@@ -8,23 +8,23 @@ This engine implements **Lazy SMP (Symmetric Multi-Processing)** paired with a *
 
 ```mermaid
 flowchart TD
-    subgraph Threads["Lazy SMP Coordinator (4 Worker Threads)"]
-        T0["Master Thread 0 (Depth d, d+1, d+2...)"]
-        T1["Worker Thread 1 (Depth d+1 offset, alternate moves)"]
-        T2["Worker Thread 2 (Depth d+1 offset, randomized ordering)"]
-        T3["Worker Thread 3 (Depth d+2 offset)"]
+    subgraph Threads["Lazy SMP Worker Threads"]
+        T0["Master Thread 0<br/>(Depths d, d+1, ...)"]
+        T1["Worker Thread 1<br/>(Depth +1 offset)"]
+        T2["Worker Thread 2<br/>(Expanded aspiration)"]
+        T3["Worker Thread 3<br/>(Reversed move ordering)"]
     end
 
     subgraph Memory["Shared Memory (Zero Contention)"]
-        TT[("Lockless Transposition Table (Hyatt XOR)")]
+        TT["Shared Lockless Transposition Table<br/>(Hyatt 64-bit XOR Arrays)"]
     end
 
-    T0 <-->|"Lockless Read / Write"| TT
-    T1 <-->|"Lockless Read / Write"| TT
-    T2 <-->|"Lockless Read / Write"| TT
-    T3 <-->|"Lockless Read / Write"| TT
+    T0 ---|Read / Write| TT
+    T1 ---|Read / Write| TT
+    T2 ---|Read / Write| TT
+    T3 ---|Read / Write| TT
 
-    T0 -->|"Time Expired / Best Move Found"| Stop["Raise Volatile Stop Flag"]
+    T0 -->|"Time Expired"| Stop["Raise Volatile Stop Flag"]
     Stop --> T1
     Stop --> T2
     Stop --> T3
@@ -43,7 +43,7 @@ Why it works:
 
 ### Thread Offsetting Strategy
 If all 4 threads searched the exact same tree in lockstep, they would duplicate work. The coordinator injects subtle search divergence:
-- **Master Thread (T0):** Searches depths sequentially: $1, 2, 3, 4, \dots$
+- **Master Thread (T0):** Searches depths sequentially: 1, 2, 3, 4, ...
 - **Worker 1 (T1):** Starts with an offset: skips depth 1 and starts directly at depth 2.
 - **Worker 2 (T2):** Searches with an expanded aspiration window to explore unorthodox tactical sacrifices.
 - **Worker 3 (T3):** Reverses the ordering of quiet moves at the root.
@@ -80,7 +80,11 @@ if ((keyXorData ^ data) == currentZobristKey) {
 ```
 
 If another thread writes to the slot concurrently and causes a torn read (reading new data with an old key), the XOR check fails:
-$$(\text{keyXorData}_{\text{old}} \oplus \text{data}_{\text{new}}) \ne \text{currentZobristKey}$$
+
+```text
+(keyXorData_old ⊕ data_new) != currentZobristKey
+```
+
 The read is treated as a cache miss, and the thread continues standard search. No locks, no atomics (`AtomicLong`), and zero CPU cache-coherency ping-pong.
 
 ---

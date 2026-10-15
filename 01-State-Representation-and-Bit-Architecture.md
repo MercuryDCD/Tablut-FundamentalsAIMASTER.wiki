@@ -10,7 +10,7 @@ The engine uses a flat, zero-allocation memory model that executes state transit
 
 Instead of nested objects or 2D arrays (`byte[9][9]`), the board is represented as a contiguous 81-byte primitive array (`byte[81]`). Contiguity keeps the entire board state inside a single 64-byte L1 CPU cache line with an adjacent prefetch.
 
-```
+```text
 Index Mapping: index = row * 9 + col
 Coordinates:   a1 (0) -> i1 (8), a2 (9) -> i2 (17) ... i9 (80)
 ```
@@ -25,7 +25,7 @@ Square contents are represented by primitive byte constants:
 
 Moves are represented as primitive 32-bit integers (`int`) rather than objects. This eliminates reference chasing and allows passing moves across register boundaries:
 
-```
+```text
 Bits  0.. 6 (7 bits): Source square index (0..80)
 Bits  7..13 (7 bits): Destination square index (0..80)
 Bits 14..20 (7 bits): Captured piece 1 index (0..80 or 127 if none)
@@ -54,17 +54,18 @@ This engine mutates the single board instance in-place and restores it with a st
 sequenceDiagram
     autonumber
     participant Search as Search Loop
-    participant Stack as Preallocated UndoStack
+    participant Stack as UndoStack (Preallocated)
     participant State as FastState (byte[81])
-    participant Hash as ZobristHash
+    participant Hash as ZobristHash (64-bit)
 
-    Search->>Stack: Borrow preallocated UndoInfo[ply]
+    Search->>Stack: Borrow UndoInfo[ply]
     Search->>State: makeMove(move, undoInfo)
-    Note over State,Hash: In-place array update + XOR hash incremental diff
-    State->>UndoInfo: Record captured pieces, previous hash, king position
+    State->>Hash: Incremental XOR update
+    State->>Stack: Record captured pieces & prior state
     Search->>Search: Recurse into child ply (ply + 1)
     Search->>State: unmakeMove(move, undoInfo)
-    Note over State,Hash: Restore captures & revert hash via recorded bitmask
+    State->>Hash: Revert XOR hash
+    State->>Stack: Restore board array from UndoInfo
 ```
 
 ### Undo Information Record
@@ -83,7 +84,7 @@ Because the stack is allocated once during engine bootstrap, search iterations p
 
 Captures in Ashton Tablut follow strict custodian mechanics with specific edge cases:
 
-1. **Active Interception:** A capture only occurs when the moving player actively flanks an enemy piece. If piece $A$ moves between two opposing pieces voluntarily, no capture occurs.
+1. **Active Interception:** A capture only occurs when the moving player actively flanks an enemy piece. If piece A moves between two opposing pieces voluntarily, no capture occurs.
 2. **Hostile Barriers as Anvils:**
    - Empty camps act as hostiles for both White and Black.
    - The Throne (`e5`) acts as a hostile anvil against adjacent pieces for both sides.
@@ -94,27 +95,29 @@ Captures in Ashton Tablut follow strict custodian mechanics with specific edge c
 
 ```mermaid
 flowchart TD
-    Start["Piece slides to destination"] --> OrthCheck["Check 4 orthogonal neighbors"]
-    OrthCheck --> IsEnemy{"Is neighbor an enemy?"}
+    Start["Piece slides to destination"] --> OrthCheck["Check orthogonal neighbors"]
+    OrthCheck --> IsEnemy{"Is neighbor<br/>an enemy?"}
     IsEnemy -- No --> NextNeighbor["Inspect next direction"]
-    IsEnemy -- Yes --> CheckFar{"Is adjacent opposite square hostile?"}
-    CheckFar -- "Yes (Enemy or Barrier)" --> CheckKing{"Is target the King?"}
-    CheckFar -- "No (Empty or Friend)" --> NextNeighbor
-    CheckKing -- No --> CaptureNormal["Capture Soldier: clear square, XOR hash"]
-    CheckKing -- Yes --> EncirclementLogic["Apply Ashton Encirclement rules (4/3/2 sides)"]
+    IsEnemy -- Yes --> CheckFar{"Is opposite square<br/>hostile or barrier?"}
+    CheckFar -- "Yes (Hostile)" --> CheckKing{"Is target<br/>the King?"}
+    CheckFar -- "No (Friendly / Empty)" --> NextNeighbor
+    CheckKing -- No --> CaptureNormal["Capture Soldier:<br/>clear square, update XOR hash"]
+    CheckKing -- Yes --> EncirclementLogic["Apply Ashton Encirclement<br/>(4 / 3 / 2 sides rule)"]
 ```
 
 ---
 
 ## 64-Bit Incremental Zobrist Hashing
 
-Position identification uses Zobrist hashing. At engine startup, a pseudo-random number generator initializes a static table of 64-bit integers:
-`ZOBRIST_TABLE[num_pieces][81]`.
+Position identification uses Zobrist hashing. At engine startup, a pseudo-random number generator initializes a static table of 64-bit integers: `ZOBRIST_TABLE[num_pieces][81]`.
 
-When a piece moves from $s_1$ to $s_2$:
-$$\text{Hash}_{\text{new}} = \text{Hash}_{\text{old}} \oplus \text{Table}[P][s_1] \oplus \text{Table}[P][s_2] \oplus \text{Table}[\text{Captured}][s_c] \oplus \text{SideToMoveKey}$$
+When a piece moves from `s1` to `s2`:
 
-Because XOR is its own inverse ($A \oplus B \oplus B = A$), updating the hash takes 3–5 arithmetic instructions. Recomputing the full board hash from scratch is never required during search.
+```text
+Hash_new = Hash_old ⊕ Table[Piece][s1] ⊕ Table[Piece][s2] ⊕ Table[Captured][sc] ⊕ SideToMoveKey
+```
+
+Because XOR is its own inverse (`A ⊕ B ⊕ B = A`), updating the hash takes 3–5 arithmetic instructions. Recomputing the full board hash from scratch is never required during search.
 
 ### Two-Fold Repetition Detection
 Official Ashton Tablut rules state that reaching the exact same board state twice results in a draw. The engine maintains a circular 64-bit hash history array. Before executing search branches, it checks if the current Zobrist hash has appeared previously on the path from root. If so, it returns a score of `0` immediately, pruning cyclic repetition loops.

@@ -2,27 +2,27 @@
 
 In tournament matches, spending search time on the first 3–5 moves is inefficient. The initial board topology has known optimal responses that clear escape channels for White and establish perimeter blockades for Black.
 
-Storing every opening variation explicitly would inflate book size. Because the $9 \times 9$ Ashton Tablut board is square and symmetric, the engine leverages the **$D_4$ Dihedral Symmetry Group** to compress opening knowledge by an exact factor of 8.
+Storing every opening variation explicitly would inflate book size. Because the 9 × 9 Ashton Tablut board is square and symmetric, the engine leverages the **D4 Dihedral Symmetry Group** to compress opening knowledge by an exact factor of 8.
 
 ---
 
-## $D_4$ Group Theory & Coordinate Mapping
+## D4 Group Theory & Coordinate Mapping
 
-The symmetry group of a square ($D_4$) consists of 8 isometric transformations:
-1. **$R_0$**: Identity ($0^\circ$).
-2. **$R_{90}$**: $90^\circ$ clockwise rotation.
-3. **$R_{180}$**: $180^\circ$ rotation.
-4. **$R_{270}$**: $270^\circ$ clockwise rotation.
-5. **$H$**: Horizontal reflection across the central vertical axis (`e`-file).
-6. **$V$**: Vertical reflection across the central horizontal axis (row 5).
-7. **$D_1$**: Main diagonal reflection ($a1 \leftrightarrow i9$).
-8. **$D_2$**: Anti-diagonal reflection ($a9 \leftrightarrow i1$).
+The symmetry group of a square (D4) consists of 8 isometric transformations:
+1. **R0**: Identity (0°).
+2. **R90**: 90° clockwise rotation.
+3. **R180**: 180° rotation.
+4. **R270**: 270° clockwise rotation.
+5. **H**: Horizontal reflection across the central vertical axis (`e`-file).
+6. **V**: Vertical reflection across the central horizontal axis (row 5).
+7. **D1**: Main diagonal reflection (`a1 <-> i9`).
+8. **D2**: Anti-diagonal reflection (`a9 <-> i1`).
 
 ```mermaid
 flowchart TD
     Board["Incoming Board State S"] --> Symmetries["Apply 8 D4 Transformations"]
     
-    subgraph D4["Dihedral Group Operations"]
+    subgraph D4Ops["Dihedral Transformations"]
         R0["R0: Identity"]
         R90["R90: 90° Rotate"]
         R180["R180: 180° Rotate"]
@@ -42,7 +42,7 @@ flowchart TD
     Symmetries --> D1
     Symmetries --> D2
 
-    R0 --> Canon["Canonical Key: min(ZobristHash(T_k(S)))"]
+    R0 --> Canon["Compute Canonical Key:<br/>min ZobristHash(T_k(S))"]
     R90 --> Canon
     R180 --> Canon
     R270 --> Canon
@@ -51,24 +51,30 @@ flowchart TD
     D1 --> Canon
     D2 --> Canon
 
-    Canon --> BookLookup[("Opening Book Hash Table")]
-    BookLookup --> TransMove["Inverse Transform Best Move T_k^(-1)(M)"]
-    TransMove --> Play["Play Move in 0 ms"]
+    Canon --> BookLookup["Opening Book Hash Table"]
+    BookLookup --> TransMove["Apply Inverse Symmetry<br/>M_real = T_k_inv(M_canonical)"]
+    TransMove --> Play["Play Move Instantly (0 ms)"]
 ```
 
 ### Precomputed Transformation Tables
 
 Rather than calculating matrix rotations dynamically during search, the engine precomputes two static primitive 2D arrays at startup:
-- `TRANSFORM[8][81]`: Maps square index $s \in [0..80]$ under symmetry transformation $k \in [0..7]$.
+- `TRANSFORM[8][81]`: Maps square index `s` in `[0..80]` under symmetry transformation `k` in `[0..7]`.
 - `INVERSE_TRANSFORM[8][81]`: Maps the transformed square index back to the canonical physical board coordinate.
 
 When an opening position is evaluated, the engine computes the 64-bit Zobrist hash of all 8 symmetric equivalents:
-$$K_{\text{canonical}} = \min_{k=0..7} \text{Hash}(T_k(S))$$
 
-The minimum 64-bit integer is chosen as the canonical representative. If $K_{\text{canonical}}$ exists in the opening book, the stored canonical move $M_{\text{canonical}}$ is retrieved and mapped back to the physical board using the inverse transformation:
-$$M_{\text{real}} = T_k^{-1}(M_{\text{canonical}})$$
+```text
+K_canonical = min { Hash(T_k(S)) }   for k = 0 .. 7
+```
 
-This lookup runs in **$< 0.01\text{ ms}$** without any trigonometric or floating-point calculations.
+The minimum 64-bit integer is chosen as the canonical representative. If `K_canonical` exists in the opening book, the stored canonical move `M_canonical` is retrieved and mapped back to the physical board using the inverse transformation:
+
+```text
+M_real = InverseTransform(M_canonical, k)
+```
+
+This lookup executes in **under 0.01 ms** without any trigonometric or floating-point calculations.
 
 ---
 

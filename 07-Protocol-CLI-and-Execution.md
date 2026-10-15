@@ -11,22 +11,22 @@ sequenceDiagram
     participant Client as TablutAgentClient
     participant Search as SearchEngine (Lazy SMP)
 
-    Note over Client,Server: Phase 1: Handshake
+    Note over Client,Server: Phase 1: Connection & Handshake
     Client->>Server: Connect TCP Socket
-    Client->>Server: 4-byte Big-Endian Length + "EngineName"
-    Server->>Client: Initial State JSON (9x9 board matrix)
+    Client->>Server: 4-byte Length + "EngineName"
+    Server->>Client: Initial State JSON (9x9 board)
 
-    Note over Client,Server: Phase 2: Game Loop (My Turn)
-    Client->>Search: launchSearch(state, timeoutBudget)
-    Search->>Search: Multi-threaded Iterative Deepening
-    Search-->>Client: Best Move (e.g., from: "e4", to: "e3")
-    Client->>Server: 4-byte Big-Endian Length + JSON Action
-    Server->>Client: Updated State Confirmation
+    Note over Client,Server: Phase 2: Active Search (Engine Turn)
+    Client->>Search: launchSearch(state, budget)
+    Search->>Search: Parallel Iterative Deepening
+    Search-->>Client: Best Move (e.g. e4 to e3)
+    Client->>Server: 4-byte Length + JSON Action
+    Server->>Client: State Confirmation
 
-    Note over Client,Server: Phase 3: Opponent's Turn (CRITICAL INVARIANT)
-    Note over Client: Block completely on socket read (in.read())
-    Note over Client: 0% CPU consumption across all threads
-    Server->>Client: Broadcast Opponent Move & New State JSON
+    Note over Client,Server: Phase 3: Opponent Turn (Zero CPU Invariant)
+    Note over Client: Block on socket read: in.read()
+    Note over Client: 0% CPU consumption across all cores
+    Server->>Client: Broadcast Opponent Move & State JSON
 ```
 
 ---
@@ -40,7 +40,7 @@ The referee server communicates over TCP ports:
 ### 4-Byte Big-Endian Framing
 Every transmission starts with a 4-byte signed big-endian integer representing the length of the UTF-8 payload in bytes, immediately followed by the raw JSON string:
 
-```
+```text
 [Length (4 bytes, Big-Endian)] [Payload (UTF-8 Encoded JSON)]
 ```
 
@@ -115,5 +115,7 @@ exec java -server \
 
 ### Dynamic Time Budget Allocation
 The engine dynamically parses the `<TIMEOUT_SECONDS>` parameter and assigns safe execution budgets:
-$$T_{\text{max\_turn}} = \text{timeout} \times 0.90$$
+```text
+T_max_turn = timeout * 0.90
+```
 For a 60-second limit, search terminates at 54 seconds. For a 15-second limit, it terminates at 13.5 seconds. This guarantees that network transmission delays and OS context switches will never exceed the server-enforced deadline.

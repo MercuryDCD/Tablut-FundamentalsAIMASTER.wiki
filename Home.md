@@ -11,19 +11,19 @@ flowchart TD
     end
 
     subgraph Client["Engine Architecture"]
-        Comm["TCP Client (4-byte Big-Endian Framing)"]
-        Book["Opening Book (D4 Dihedral Symmetry)"]
-        Search["Iterative Deepening Search (PVS + Aspiration)"]
-        SMP["Lazy SMP Coordinator (4 CPU Workers)"]
-        TT[("Lockless Transposition Table (Hyatt XOR)")]
+        Comm["TCP Client<br/>(4-byte Big-Endian Framing)"]
+        Book["Opening Book<br/>(D4 Dihedral Symmetry)"]
+        Search["Iterative Deepening Search<br/>(PVS + Aspiration)"]
+        SMP["Lazy SMP Coordinator<br/>(4 CPU Workers)"]
+        TT["Lockless Transposition Table<br/>(Hyatt 64-bit XOR)"]
         Eval["Parameterized Evaluation Engine"]
-        State["FastState (81-byte Array, Zero-GC Undo)"]
+        State["FastState Engine<br/>(81-byte Array, Zero-GC Undo)"]
 
-        Comm <-->|"JSON Actions"| Server
+        Comm <-->|JSON Actions| Server
         Comm --> Book
-        Book -->|"Miss / Turns > 5"| Search
+        Book -->|Miss or Turns > 5| Search
         Search --> SMP
-        SMP <--> TT
+        SMP <-->|Read / Write| TT
         SMP --> State
         SMP --> Eval
     end
@@ -33,11 +33,11 @@ flowchart TD
 
 ## Ashton Tablut Overview
 
-Ashton Tablut is an ancient Nordic tafl game played on a $9 \times 9$ board with asymmetric forces and objectives:
+Ashton Tablut is an ancient Nordic tafl game played on a 9 × 9 board with asymmetric forces and objectives:
 
-- **White (Defenders):** 1 King ($K$) starting at the central Throne (`e5`) protected by 8 White Soldiers ($W$). 
+- **White (Defenders):** 1 King (K) starting at the central Throne (`e5`) protected by 8 White Soldiers (W). 
   - *Objective:* Navigate the King to any of the 16 peripheral escape squares.
-- **Black (Attackers):** 16 Black Soldiers ($B$) positioned in 4 perimeter camps (4 per camp).
+- **Black (Attackers):** 16 Black Soldiers (B) positioned in 4 perimeter camps (4 per camp).
   - *Objective:* Capture the White King before he escapes.
 
 ### Special Squares & Rules
@@ -64,7 +64,7 @@ Ashton Tablut is an ancient Nordic tafl game played on a $9 \times 9$ board with
 - **85M+ NPS State Engine:** `FastState` represents the board as a flat 81-byte array with bit-packed 32-bit moves and stack-allocated undo structs. Zero heap allocations during search tree traversals.
 - **Advanced Tactical Search:** Principal Variation Search (PVS) with Aspiration Windows, Iterative Deepening (IDS), Quiescence Search over captures and escape checks, and multi-tiered move ordering.
 - **Lockless Lazy SMP:** Linear search speedup across multi-core CPU instances using a Hyatt lockless XOR Transposition Table without thread synchronization overhead.
-- **Dihedral Group Symmetry ($D_4$):** An 8-fold opening book compression using precomputed coordinate maps for all 4 rotations and 4 reflections.
+- **Dihedral Group Symmetry (D4):** An 8-fold opening book compression using precomputed coordinate maps for all 4 rotations and 4 reflections.
 - **Automated SPSA Tuning:** Continuous parameter optimization running over headless in-memory matches to balance heuristic weights without manual trial and error.
 
 ---
@@ -76,7 +76,7 @@ Explore the dedicated chapters below for detailed specifications, mathematical f
 1. **[[01. State Representation & Core Engine|01-State-Representation-and-Bit-Architecture]]**: Flat byte arrays, zero-GC make/unmake cycles, Zobrist hashing, and rule verification.
 2. **[[02. Search & Pruning Algorithms|02-Search-and-Pruning-Algorithms]]**: PVS, Aspiration Windows, Quiescence Search, dynamic time management, and move ordering.
 3. **[[03. Heuristics & Domain Knowledge|03-Heuristics-and-Domain-Knowledge]]**: Escape corridors, double-threat forks, rhombus blockades, citadel anvils, and swarm distance gradients.
-4. **[[04. Opening Book & Dihedral Symmetry|04-Opening-Book-and-Dihedral-Symmetry]]**: Mathematical formulation of $D_4$ group symmetry, coordinate rotation matrices, and canonical lines.
+4. **[[04. Opening Book & Dihedral Symmetry|04-Opening-Book-and-Dihedral-Symmetry]]**: Mathematical formulation of D4 group symmetry, coordinate rotation matrices, and canonical lines.
 5. **[[05. Concurrency & Lazy SMP|05-Concurrency-and-Lazy-SMP]]**: Multi-threaded tree search, thread offsetting, and atomic Hyatt lockless 64-bit Transposition Tables.
 6. **[[06. Offline Tuning Pipeline (SPSA)|06-Offline-Tuning-Pipeline-SPSA]]**: Headless simulation harness, Simultaneous Perturbation Stochastic Approximation, loss functions, and atomic weight checkpoints.
 7. **[[07. Protocol, CLI & Deployment|07-Protocol-CLI-and-Execution]]**: 4-byte big-endian TCP framing, dynamic timeout budgets, opponent-turn zero CPU invariants, and VM deployment standards.
