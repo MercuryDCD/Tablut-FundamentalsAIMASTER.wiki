@@ -73,7 +73,7 @@ Measuring distance to the generic board perimeter caused the King to navigate di
 The optimal perimeter blockade for Black forms an 8-point ring (the Ashton Rhombus) combined with preserved camp fronts, while White counters by constructing proactive 2-step `SAFE_FORK` breakouts escorted by a cohesive defender shield:
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/master/assets/heuristics_geometry.svg" alt="Black 8-Point Rhombus Blockade vs White Proactive SAFE_FORK and Shield Cohesion" width="100%"/>
+  <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/assets/heuristics_geometry.svg" alt="Black 8-Point Rhombus Blockade vs White Proactive SAFE_FORK and Shield Cohesion" width="100%"/>
 </p>
 
 Occupying squares `c2, g2, b3, h3, b7, h7, c8, g8` intercepts all diagonal and orthogonal escape rays radiating from the central castle before the King can reach the perimeter. `BlackHeuristics.java` evaluates occupancy of these 8 key squares, penalizing Black whenever a soldier breaks the ring unnecessarily.
@@ -125,7 +125,9 @@ $$\text{Score}_{\text{White}}(S) = \sum_{i=1}^{12} w_{w,i} \cdot f_{w,i}(S) - \s
 
 To conform to the Negamax convention (where the score is always expressed relative to the player whose turn it is to move):
 
-$$\text{Evaluate}(S) = \begin{cases} +\text{Score}_{\text{White}}(S), & \text{if } \text{turn} = \text{WHITE} \\ -\text{Score}_{\text{White}}(S), & \text{if } \text{turn} = \text{BLACK} \end{cases}$$
+$$
+\text{Evaluate}(S) = \begin{cases} +\text{Score}_{\text{White}}(S), & \text{if } \text{turn} = \text{WHITE} \\ -\text{Score}_{\text{White}}(S), & \text{if } \text{turn} = \text{BLACK} \end{cases}
+$$
 
 ```mermaid
 ---

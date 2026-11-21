@@ -65,7 +65,7 @@ Heap allocations are strictly prohibited inside the search loop. Creating a `new
 Instead, every move is encoded into a primitive 32-bit `int` (`Move.java`), matching our zero-allocation memory layout alongside `byte[81]` and the 64-bit Transposition Table entry:
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/master/assets/bit_architecture.svg" alt="Zero-Allocation Memory Layout and Primitive Bit-Packing" width="100%"/>
+  <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/assets/bit_architecture.svg" alt="Zero-Allocation Memory Layout and Primitive Bit-Packing" width="100%"/>
 </p>
 
 ```java
@@ -210,7 +210,9 @@ public static final long BLACK_TURN_KEY;
 ### 5.2 $O(1)$ Incremental Updates
 When a piece moves from square $u$ to square $v$, the hash is updated with three XOR operations:
 
-$$\text{Hash}' = \text{Hash} \oplus \text{Key}(P, u) \oplus \text{Key}(P, v) \oplus \text{BLACK\_TURN\_KEY}$$
+$$
+\text{Hash}' = \text{Hash} \oplus \text{Key}(P, u) \oplus \text{Key}(P, v) \oplus \text{BlackTurnKey}
+$$
 
 If the move captures an enemy pawn at square $c$:
 

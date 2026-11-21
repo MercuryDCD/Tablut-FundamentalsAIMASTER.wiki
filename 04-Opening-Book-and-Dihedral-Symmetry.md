@@ -15,7 +15,7 @@ The board's geometric symmetry is governed by the **Dihedral Group of order 8 ($
 * **4 Reflections:** Horizontal reflection (across row 4), Vertical reflection (across col 4), Main diagonal reflection ($y = x$), and Anti-diagonal reflection ($y = -x$).
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/master/assets/d4_symmetry.svg" alt="Dihedral Symmetry Group D4 — 8-Fold Opening Book Compression" width="100%"/>
+  <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/assets/d4_symmetry.svg" alt="Dihedral Symmetry Group D4 — 8-Fold Opening Book Compression" width="100%"/>
 </p>
 
 ### 1.1 Precomputed Coordinate Transformation Tables

@@ -91,7 +91,7 @@ Each bucket $b$ contains two contiguous slots:
 $$\text{tableLocks}[\text{index}] = \text{zobristHash} \oplus \text{tableData}[\text{index}]$$
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/master/assets/bit_architecture.svg" alt="64-Bit Packed Transposition Table Entry and 2-Slot Bucket Hierarchy" width="100%"/>
+  <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/assets/bit_architecture.svg" alt="64-Bit Packed Transposition Table Entry and 2-Slot Bucket Hierarchy" width="100%"/>
 </p>
 
 ### 2.2 Atomic Verification on Probe (`VarHandle` Opaque Access)
