@@ -8,4 +8,4 @@
 * [[05. Concurrency & Lazy SMP|05-Concurrency-and-Lazy-SMP]]
 * [[06. Offline Tuning Pipeline (SPSA)|06-Offline-Tuning-Pipeline-SPSA]]
 * [[07. Protocol, CLI & Execution|07-Protocol-CLI-and-Execution]]
-* [[08. VM Deployment & Verification Guide (Pre-Submission Readiness)|08-VM-Deployment-and-Verification-Guide]]
+* [[08. VM Deployment & Verification Guide|08-VM-Deployment-and-Verification-Guide]]

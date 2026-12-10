@@ -1,20 +1,16 @@
 # 05 — Concurrency & Lazy SMP
 
-Tournament matches run in a virtualized 4-vCPU Debian environment. Utilizing all four processor cores without incurring lock contention or synchronization latency is critical for reaching deep search plies within the allotted move timeout.
+The official competition Virtual Machine provides **4 vCPUs**. Searching on a single thread leaves 75% of compute capacity idle and forfeits 1 to 2 full plies of lookahead depth.
 
-This document details the multi-core search coordinator (`ParallelSearchEngine.java`), the shared lockless Transposition Table (`TranspositionTable.java`), and the thread management invariants that maintain 0.0% CPU consumption during the opponent's turn.
+This page explains how `ParallelSearchEngine.java` and `TranspositionTable.java` scale across 4 cores (**3.85x speedup**) using zero-lock **Lazy SMP**, a 134 MB 2-slot bucket Transposition Table backed by Java `VarHandle` Hyatt XOR verification, TOCTOU-free probing, worker diversification, and strict **0.0% CPU** compliance during the opponent's turn.
 
 ---
 
-## 1. Concurrency Model: Lazy SMP vs. Tree Partitioning
+## 1. Concurrency Model: Why Lazy SMP Beats YBW
 
-Parallelizing alpha-beta search on shared-memory multi-core systems is traditionally handled via two distinct architectures:
-
-1. **Work-Stealing & Tree Splitting (e.g., Young Brothers Wait - YBW):**
-   Threads split nodes deep in the search tree. When a thread encounters an all-node or cut-node, it spawns child tasks into a thread-safe work-stealing queue.
-   * *The Problem:* YBW introduces severe synchronization overhead, lock contention, job-queue allocations, and thread starvation in asymmetric game trees with high branch-pruning rates.
-2. **Lazy SMP (Shared Memory Parallelism):**
-   All available worker threads execute independent Iterative Deepening Searches starting from the root position. The threads do not communicate directly, do not pass messages, and do not lock tree nodes. Instead, they interact exclusively by reading and writing to a single, globally shared **Transposition Table**.
+Parallel alpha-beta search historically uses one of two architectures:
+1. **Work-Stealing / Tree Splitting (Young Brothers Wait — YBW):** Worker threads split subtrees at interior cut/all nodes via lock-protected work-stealing queues. In Tablut (30–60 moves per ply with >80% first-move beta cutoffs), queue allocations, mutex locks, and thread starvation on split points create severe coordination overhead that degrades speed.
+2. **Lazy SMP (Shared Memory Parallelism):** All 4 threads run independent Iterative Deepening searches from the same root position. Workers pass zero messages and acquire zero tree locks; they share knowledge **solely through one lock-free Transposition Table**.
 
 ```mermaid
 ---
@@ -31,10 +27,10 @@ flowchart TD
     Coord["ParallelEngine\nCoordinator\nvolatile stop"]:::coord
 
     subgraph Workers["Diversified Lazy SMP Worker Pool"]
-        W0["Thread 0\nIDS d=1,2,3...\nOrder (i+0)%N"]:::worker
-        W1["Thread 1\nIDS d=2,3,4...\nOrder (i+1)%N"]:::worker
-        W2["Thread 2\nIDS d=1,2,3...\nOrder (i+2)%N"]:::worker
-        W3["Thread 3\nIDS d=2,3,4...\nOrder (i+3)%N"]:::worker
+        W0["Thread 0 (Master)\nIDS d=1,2,3..."]:::worker
+        W1["Thread 1 (Helper)\nIDS d=2,3,4...\nSwap Top 5"]:::worker
+        W2["Thread 2 (Helper)\nIDS d=1,2,3...\nSwap Top 5"]:::worker
+        W3["Thread 3 (Helper)\nIDS d=2,3,4...\nSwap Top 5"]:::worker
     end
 
     Coord --> W0
@@ -56,67 +52,75 @@ flowchart TD
     Join --> Park["Join & Park\n0% CPU Idle"]:::coord
 ```
 
-### 1.1 Why Lazy SMP Wins
-When Thread 0 searches a branch and writes its evaluated cutoffs, depths, and best moves into the shared Transposition Table, Threads 1, 2, and 3 immediately read those entries when reaching the same or transposed positions. The helper threads use those cached results to skip entire subtrees or reorder candidate moves, accelerating their own pruning.
-
-There are no thread locks, no condition variables, and zero memory allocation. On 4 vCPUs, Lazy SMP delivers near-linear scaling without the debugging hazards of distributed tree splitting.
+**Why it speeds up:** When Helper 1 explores a deeper branch and writes its best move and exact/lower bound to the shared Transposition Table, Master 0 reads that cached entry moments later via another move transposition, skipping entire subtrees or ordering the refutation first.
 
 ---
 
-## 2. Lockless Transposition Table: Hyatt's XOR Invariant & 2-Slot Buckets
+## 2. Lockless 2-Slot Transposition Table (`TranspositionTable.java`)
 
-A shared Transposition Table accessed concurrently by 4 threads risks **data races**. If Thread $A$ writes an entry while Thread $B$ is reading it, Thread $B$ might read a "torn" 64-bit word (a hybrid entry with part of the old state and part of the new state), leading to corrupted moves or false cutoffs.
+At 25+ million nodes per second across 4 threads, concurrent reads and writes frequently target the exact same slot. Without synchronization or protection, a thread can observe a **torn read**—combining part of an old entry with part of a new entry—and return a garbage move or bogus cutoff.
 
-Synchronizing access via Java locks (`ReentrantLock`, `synchronized`, or `StampedLock`) degrades performance: thread contention on 20+ million operations per second destroys throughput.
+Traditional Java locks (`synchronized`, `ReentrantLock`) serialize access and destroy throughput. Instead, `TranspositionTable.java` pairs **Bob Hyatt's Lockless XOR Verification** with Java 9+ **`VarHandle` opaque array semantics** and hardware memory fences.
 
-`TranspositionTable.java` implements **Bob Hyatt's Lockless XOR Algorithm** combined with a **2-Slot Bucket architecture**, completely eliminating synchronization primitives:
-
-### 2.1 Parallel Primitive Arrays & 2-Slot Layout
-The table stores $2^{23} = 8,388,608$ entries organized into $4,194,304$ buckets using two parallel flat primitive arrays (~134 MB of heap memory):
+### 2.1 Memory Footprint & 64-Bit Field Packing (`134 MB`)
+The table allocates $2^{23} = 8{,}388{,}608$ entries organized into $4{,}194{,}304$ **two-slot buckets** (`bucketMask = (size >>> 1) - 1`), consuming **~134 MB** across two flat `long[]` arrays (plus `LongAdder` hit/miss/cutoff counters for lock-free diagnostics):
 
 ```java
-private final long[] tableLocks = new long[size]; // 8,388,608 slots
-private final long[] tableData  = new long[size]; // 8,388,608 slots
+private final long[] tableLocks = new long[size]; // stores zobristHash ^ data
+private final long[] tableData  = new long[size]; // packed 64-bit entry
 ```
 
-Each bucket $b$ contains two contiguous slots:
-* **Slot 0 (`idx = 2 * b`): Depth-Preferred Slot.**
-  Stores high-depth strategic evaluations. A new entry replaces Slot 0 only if $d_{\text{new}} \ge d_{\text{old}}$ or if the existing entry belongs to an older search age.
-* **Slot 1 (`idx = 2 * b + 1`): Always-Replace Fallback Slot.**
-  Overwritten on every write collision, capturing short-lived tactical transpositions without dislodging deep nodes from Slot 0.
+Every `packData(score, move, depth, flag, age)` encodes 5 fields into one `long`:
+* **Bits `23..0` (24 bits):** `score` (two's-complement signed integer, ply-normalized for mates).
+* **Bits `39..24` (16 bits):** `bestMove` (packed `Move` bits `0..13`, unsigned).
+* **Bits `47..40` (8 bits):** `depth` (remaining search depth).
+* **Bits `55..48` (8 bits):** `flag` (`FLAG_NONE=0`, `FLAG_EXACT=1`, `FLAG_LOWER_BOUND=2`, `FLAG_UPPER_BOUND=3`).
+* **Bits `63..56` (8 bits):** `age` (incremental search turn `currentAge`, updated by `newSearch()`).
 
-* `tableData[index]`: A packed 64-bit integer encoding move, score, depth, node type flag, and table age.
-* `tableLocks[index]`: An XOR-masked verification word:
-
-$$\text{tableLocks}[\text{index}] = \text{zobristHash} \oplus \text{tableData}[\text{index}]$$
+Notice how `unpackScore` restores the signed 32-bit `int` using bit 23 sign extension:
+```java
+int s = (int) (data & 0xFFFFFFL);
+if ((s & 0x800000) != 0) {
+    s |= 0xFF000000; // Sign-extend 24-bit negative scores back to 32-bit int
+}
+```
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/assets/bit_architecture.svg" alt="64-Bit Packed Transposition Table Entry and 2-Slot Bucket Hierarchy" width="100%"/>
 </p>
 
-### 2.2 Atomic Verification on Probe (`VarHandle` Opaque Access)
-In Phase 16, `TranspositionTable.java` upgraded raw array accesses to Java **`MethodHandles.VarHandle` opaque reads/writes** (`LOCK_VH` and `DATA_VH`) with `LongAdder` diagnostics. Opaque mode prevents the JIT compiler from hoisting or tearing 64-bit `long` accesses across concurrent Lazy SMP workers while incurring zero mutex or memory-fence overhead.
+### 2.2 2-Slot Bucket Replacement, Promotion & Demotion Policy
+Each bucket `b = (int)(zobristHash & bucketMask)` holds two contiguous slots (`slot0 = b << 1`, `slot1 = slot0 | 1`). `TranspositionTable.record` handles three explicit cases:
+1. **Hit in Slot 0 (Depth-Preferred):** Overwrites Slot 0 only if `depth >= oldDepth0 || oldAge0 != currentAge` (preserving `unpackMove(data0)` if new `bestMove == NO_MOVE`).
+2. **Hit in Slot 1 (Always-Replace):** If the updated entry is strictly deeper than Slot 0 (`depth > oldDepth0`) or Slot 0 is stale (`oldAge0 != currentAge`), Slot 0 is **demoted** to Slot 1 (`writeSlot(slot1, data0, lock0)`) and the new entry is **promoted** into Slot 0. Otherwise Slot 1 updates in place.
+3. **Miss in Both Slots:** If Slot 0 is empty (`FLAG_NONE`), stale, or `depth >= oldDepth0`, any valid Slot 0 entry demotes to Slot 1 and the new entry takes Slot 0; otherwise the new entry writes into Slot 1 without evicting the deeper Slot 0 entry.
 
-When a thread probes a position with hash `zobristHash`:
-1. It computes bucket index `b = (int)(zobristHash & bucketMask)`.
-2. It tests Slot 0 (`idx = 2 * b`). If valid and matching, it uses Slot 0.
-3. If Slot 0 misses, it immediately tests Slot 1 (`idx = 2 * b + 1`).
+### 2.3 Ply-Normalized Mate Distance (`scoreToTt` / `scoreFromTt`)
+A forced win found at `ply = 4` (`WIN_SCORE - 4` = mate in 4 plies from root) represents a **mate in 0 plies from the stored node**. If read later via transposition at `ply = 2`, returning `WIN_SCORE - 4` would lie about distance-to-mate!
+
+Therefore, `TranspositionTable` stores mate scores relative to the node (`score >= WIN_THRESHOLD -> score + ply`; `<= -WIN_THRESHOLD -> score - ply`) and subtracts/adds the reader's `ply` back inside `scoreFromTt` on probe.
+
+### 2.4 Lockless XOR + `VarHandle` Fences + TOCTOU-Safe `probeRaw`
+Even without mutexes, the JIT compiler or CPU could reorder reads/writes unless memory barriers are explicit. `TranspositionTable` enforces exact ordering:
 
 ```java
-long data = (long) DATA_VH.getOpaque(tableData, slotIdx);
-long lock = (long) LOCK_VH.getOpaque(tableLocks, slotIdx);
+// Writer (writeSlot): write payload FIRST, fence, then publish XOR key
+DATA_VH.setOpaque(tableData, slot, data);
+VarHandle.storeStoreFence();
+LOCK_VH.setOpaque(tableLocks, slot, zobristHash ^ data);
 
-if ((lock ^ data) == zobristHash) {
-    // Valid entry: data is consistent and matches current position
-    int move  = (int)((data >>> 24) & 0xFFFF);
-    int score = (int)(data >> 40);
-    int depth = (int)((data >>> 16) & 0xFF);
-    int flag  = (int)((data >>> 8) & 0xFF);
-    // Proceed with cutoff or move ordering...
+// Reader (probeRaw): read XOR key FIRST, fence, then read payload
+long lock = (long) LOCK_VH.getOpaque(tableLocks, slot);
+VarHandle.loadLoadFence();
+long data = (long) DATA_VH.getOpaque(tableData, slot);
+
+if ((lock ^ data) == zobristHash && unpackFlag(data) != FLAG_NONE) {
+    return data; // Verified immutable 64-bit snapshot
 }
 ```
 
-If a concurrent thread overwrites `tableData[index]` during a read, the relationship `(lock ^ data) == zobristHash` breaks with near certainty (collision probability $2^{-64}$). The read simply registers as a harmless cache miss. The thread falls back to computing the search branch normally, avoiding corrupted evaluations without requiring mutex locks.
+* **Why `probeRaw` beats returning a slot index:** Calling separate getters (`getDepth(slot)`, `getScore(slot)`) after probing introduces a **TOCTOU (Time-of-Check to Time-of-Use) race**: another worker might overwrite `tableData[slot]` in between calls! `probeRaw` returns the verified 64-bit `long data` snapshot on the stack so all unpacked fields (`score`, `move`, `depth`, `flag`) come strictly from the same atomic entry.
+* **Concrete torn-read example:** Suppose Thread 0 overwrites Position $A$ (`0xAAAA`) with Position $B$ (`0xBBBB`). If Thread 1 reads `lock_A` (`0xAAAA ^ data_A`) and then `data_B`, `(lock_A ^ data_B) != 0xAAAA` unless `data_A == data_B` or random 64-bit collision ($2^{-64}$). Thread 1 treats it as a harmless cache miss and probes Slot 1 or searches normally.
 
 ```mermaid
 ---
@@ -134,7 +138,7 @@ flowchart TD
 
     subgraph Writer["Thread 0 (Lockless Writer)"]
         W1["Pack 64-bit\ntableData"]:::write --> W2["DATA_VH\n.setOpaque()"]:::write
-        W2 --> W3["LOCK_VH\n.setOpaque()"]:::write
+        W2 --> W3["storeStoreFence\nLOCK_VH.set()"]:::write
     end
 
     subgraph Shared["Shared Heap Arrays (Zero Locks · 134 MB)"]
@@ -145,10 +149,10 @@ flowchart TD
     end
 
     subgraph Reader["Thread 1 (Lockless Reader: Slot 0 -> Slot 1)"]
-        P1["data =\ngetOpaque()"]:::read
-        P2["lock =\ngetOpaque()"]:::read
-        TableData -. "Opaque Read" .-> P1
-        TableLocks -. "Opaque Read" .-> P2
+        P1["lock =\ngetOpaque()"]:::read
+        P2["loadLoadFence\ndata = get()"]:::read
+        TableLocks -. "Opaque Read" .-> P1
+        TableData -. "Opaque Read" .-> P2
         P1 --> Check{"(lock ^ data)\n== hash?"}:::dec
         P2 --> Check
         Check -- "Consistent" --> Valid["Cache HIT\nMove, Score,\nDepth, Flags"]:::hit
@@ -158,42 +162,25 @@ flowchart TD
 
 ---
 
-## 3. Search Coordination & Worker Diversification
+## 3. Worker Diversification & Forced-Loss-Protected Selection
 
-If four threads execute identical searches, they explore the same nodes and provide no speedup. `ParallelSearchEngine.java` introduces deliberate search diversification:
+Running 4 identical searches wastes 3 threads repeating identical work. `ParallelSearchEngine.java` diversifies its `HelperWorker` pool (Threads `1..3`) with zero allocation (`preallocated rootMoves`, `history`, `killers` per worker):
 
-### 3.1 Depth Staggering
-Helper threads start search iterations at alternating depth offsets:
-* Master Thread 0: $d = 1, 2, 3, 4, 5, \dots$
-* Helper Thread 1: Starts at depth $1 + (1 \pmod 2) = 2$
-* Helper Thread 2: Starts at depth $1 + (2 \pmod 2) = 1$
-* Helper Thread 3: Starts at depth $1 + (3 \pmod 2) = 2$
+1. **Staggered Starting Depth:** Master 0 starts at Depth `1`; Helper `threadId` starts at `1 + (threadId % 2)` (so Helpers 1 and 3 start at Depth `2` and pre-warm deeper TT entries, while Helper 2 starts at Depth `1`).
+2. **Top-5 Root Move Swap (`completedDepth == 0`):** Each helper keeps `rootMoves[0]` (the main PV/TT candidate) first, then swaps `rootMoves[1]` with `rootMoves[1 + (threadId % Math.min(numRootMoves - 1, 5))]`. On Depth 2 onward, every worker uses `sortRootByScores` to track true minimax ordering while keeping TT cross-pollination rich.
 
-Helper threads search ahead or around the master thread, pre-populating deeper positions in the shared Transposition Table.
-
-### 3.2 Root Move Permutations
-At the root of the search tree, each worker thread evaluates the candidate moves in a shifted order:
-
-$$\text{Index}_{\text{thread } t}(i) = (i + t) \pmod N_{\text{moves}}$$
-
-Worker threads evaluate different initial candidate moves as their primary branches. The first thread to establish a $\beta$-cutoff populates the Transposition Table, allowing other threads to immediately prune identical subtrees when they reach those moves.
-
-### 3.3 Forced-Loss-Protected Worker Selection (`isBetterWorkerResult`) & Partial-Depth Adoption
-Upon joining all worker threads at the search deadline, `ParallelSearchEngine.chooseBestWorker` reconciles results via `isBetterWorkerResult` (hardened in Phases 15–17):
-* **Faster Forced Mate Wins:** Any worker finding a strictly shorter forced win (`score >= WIN_THRESHOLD`) takes immediate priority.
-* **Forced-Loss Depth Protection:** A shallower search result (e.g., Depth 8) can never overwrite a deeper worker's forced-loss detection (e.g., Depth 9 `-WIN + ply`), preventing blind optimism from hiding a proven tactical loss.
-* **Equal-Depth Non-Loss Survival & Delayed-Loss Preference:** At equal depth, a non-loss heuristic score always replaces a forced-loss score; if both are forced losses, the line delaying defeat longer is preferred.
-* **Verified Partial-Depth Root Adoption:** Each worker adopts an in-window non-hanging improvement (`alpha < bestScoreThisDepth < beta`) completed at depth $d$ after `rootMoves[0]` finished when the hard deadline interrupts mid-iteration.
+### 3.1 Reconciling Workers Safely (`isBetterWorkerResult`)
+When the deadline expires and all workers join, `chooseBestWorker` filters candidates through strict priority rules:
+1. **Faster Forced Mate Wins:** Any worker reporting `score >= WIN_THRESHOLD` beats non-win lines; between two wins, strictly higher score (shorter `WIN_SCORE - ply`) wins.
+2. **Forced-Loss Depth Guard:** A shallower result can **never** replace a deeper worker's proven forced loss (`<= -WIN_THRESHOLD`), preventing short-horizon optimism from ignoring a deeper mate threat.
+3. **Survival & Delay Preference:** At equal or greater depth, a non-loss heuristic score (`> -WIN_THRESHOLD`) always beats a forced loss; between two forced losses, the line with the higher score (longest delay before defeat) wins.
+4. **Deeper Completed Search + Verified Partial-Depth Adoption:** Each worker tracks its own partial Depth $d+1$ improvement whenever `rootMoves[0]` completed, an in-window PVS candidate beat `alpha < bestScoreThisDepth < beta`, and `!bestMoveHangs`.
 
 ---
 
-## 4. The Opponent-Turn Invariant (0.0% CPU Usage)
+## 4. Strict Adversary-Turn Invariant (0.0% CPU)
 
-Tournament rules explicitly prohibit computing during the opponent's turn. Any background pondering or asynchronous search while the referee server awaits the opponent's move results in disqualification.
-
-`ParallelSearchEngine.java` and `TablutAgentClient.java` enforce this constraint:
-
-1. **Worker Thread Join:** When the search deadline expires or the master thread completes depth traversal, the coordinator sets a `volatile boolean stopped = true` flag.
-2. All helper threads terminate their active search loops, unwind their stacks, and are joined back into a dormant thread pool.
-3. The client writes its move to the referee TCP socket and immediately executes a **synchronous, blocking read** (`socket.getInputStream().read()`).
-4. While waiting for the opponent's move, all four cores drop to **0.0% CPU usage**, satisfying tournament execution requirements.
+Official tournament rules disqualify any player whose threads remain active during the opponent's turn:
+1. When Master finishes or reaches `hardDeadlineMs`, it sets `volatile boolean coordinator.stopped = true`.
+2. `ParallelSearchEngine.search` blocks on `helperFutures[i].get()` until **every helper thread** unwinds out of `negamax` / `QuiescenceSearch` and enters `ExecutorService` idle state (`WAITING`).
+3. `TablutAgentClient` dispatches the JSON action over TCP and enters `DataInputStream.readFully()`, blocking at OS kernel level with **0.0% CPU usage** across all 4 cores.

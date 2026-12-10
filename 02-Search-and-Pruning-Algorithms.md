@@ -1,37 +1,48 @@
 # 02 — Search & Pruning Algorithms
 
-Tree traversal efficiency dictates competitive strength. Searching an Ashton Tablut game tree is particularly challenging due to an asymmetric branching factor ranging from 30 to over 60 legal moves per position. An unpruned minimax tree grows exponentially, making depth 5 unreachable within reasonable time limits.
+In Ashton Tablut, a typical board has 30 to 60 legal moves. Searching every sequence 6 plies ahead explores billions of boards, which exceeds a 60-second clock by orders of magnitude.
 
-This document details the core search algorithms, pruning techniques, and move ordering heuristics implemented in `SearchEngine.java`, `MoveOrderer.java`, and `QuiescenceSearch.java`.
+To reach Depth 13–18 on 4 vCPUs (`100M–340M` nodes per move at 60s), the search engine discards provably irrelevant subtrees without changing the optimal choice—achieving a measured **40.5x node pruning reduction** over raw alpha-beta.
+
+This page explains `SearchEngine.java`, `MoveOrderer.java`, `QuiescenceSearch.java`, and `TacticalCutoffs.java` in full mathematical and algorithmic detail.
 
 ---
 
-## 1. Core Search: Negamax with Alpha-Beta & Iterative Deepening
+## 1. Core Search Framework (`SearchEngine.java`)
 
-The engine implements a zero-sum Negamax framework with $\alpha$-$\beta$ pruning. Because White and Black have opposing objectives (White maximizes the score, Black minimizes it), Negamax expresses both perspectives via score inversion:
+Engine constants fix the scoring scale and tree bounds:
+* `INFINITY = 1_000_000`, `WIN_SCORE = 100_000`, `WIN_THRESHOLD = 99_000`
+* `MAX_DEPTH = 32`, `DEFAULT_BRANCHING_FACTOR = 3.2`
 
-$$\text{negamax}(S, \alpha, \beta) = \max_{m \in \text{Moves}} \left( -\text{negamax}(S', -\beta, -\alpha) \right)$$
+### 1.1 Negamax with Alpha-Beta Pruning
+White maximizes the board score, while Black minimizes it. Instead of duplicating code in separate `minValue` and `maxValue` routines, **Negamax** negates child scores and flips the bounds at each ply:
 
-### 1.1 Distance-to-Mate Scoring
-Terminal states are scored based on their distance from the search root:
+$$\text{negamax}(S, \alpha, \beta) = \max_{m \in \text{Moves}(S)} \bigl( -\text{negamax}(S', -\beta, -\alpha) \bigr)$$
+
+* $S$: Current board state, and $S'$ is the child state produced by move $m$.
+* $\alpha$: Best score the active player can already guarantee (**lower bound**).
+* $\beta$: Best score the opponent allows before refusing this branch (**upper bound**).
+
+Whenever a move returns `score >= beta`, the opponent already holds a strictly better option earlier in the tree and will never let play reach $S$. The loop terminates remaining siblings (**beta cutoff**).
+
+### 1.2 Distance-to-Mate Scoring
+When the search reaches a terminal state at `ply` steps from the root, it adjusts `WIN_SCORE = 100_000`:
 
 ```java
-public static final int WIN_SCORE = 100_000;
-
-// Terminal score assignment at search ply
 int score = (winner == myTurn) ? (WIN_SCORE - ply) : (-WIN_SCORE + ply);
 ```
 
-Subtracting `ply` from winning scores ensures the engine selects the shortest path to victory. Adding `ply` to losing scores incentivizes delaying an unavoidable loss for as many plies as possible, creating opportunities for the opponent to make a tactical error.
+* Subtracting `ply` ensures a faster **mate in 1** (`99,999`) beats a slower **mate in 5** (`99,995`).
+* Adding `ply` to a losing score (`-99,995` beats `-99,999`) forces the losing side to delay defeat as long as possible, maximizing chances for an opponent error.
 
-### 1.2 Iterative Deepening Search (IDS)
-A competitive agent operating under strict time constraints cannot execute a fixed-depth search: a sudden timeout would discard all computations for the current depth. 
+### 1.3 Iterative Deepening Search (IDS)
+A fixed-depth search cannot survive a hard tournament clock: if the deadline hits mid-search, no complete root move is ready.
 
-Iterative Deepening Search executes consecutive depth passes: $d = 1, 2, 3, \dots, D_{\max}$. If time runs out during depth $d$, the engine immediately aborts and returns the best move verified at depth $d-1$. Furthermore, Iterative Deepening seeds the Transposition Table and Move Orderer with high-quality candidate moves from earlier iterations, accelerating subsequent $\alpha$-$\beta$ cutoffs.
+**Iterative Deepening** executes consecutive depth passes $d = 1, 2, 3, \dots, 32$. Every completed depth yields a fallback move, seeds the shared Transposition Table, and sorts `rootMoves` by depth-$d$ scores so depth $d+1$ prunes dramatically more branches.
 
 ---
 
-## 2. Advanced Tactical Pruning & Search Extensions
+## 2. Node Expansion Flow, Pruning & Extensions
 
 ```mermaid
 ---
@@ -77,163 +88,147 @@ flowchart TD
 ```
 
 ### 2.1 Principal Variation Search (PVS / NegaScout)
-At interior tree nodes with well-ordered moves, the first move evaluated is very likely to be the best move. PVS exploits this property by searching the first candidate with the full aspiration window $[\alpha, \beta]$. All subsequent moves are tested with a minimal null-window (zero-width window) $[-\alpha - 1, -\alpha]$ to prove they cannot beat $\alpha$:
+**Plain intuition:** With strong move ordering, the first candidate move is almost always best. Instead of paying full search cost for every remaining move, PVS sends a fast **null-window scout** $[-\alpha - 1, -\alpha]$ that asks a binary question: *"Can this move beat $\alpha$?"* Only if a move beats $\alpha$ (failing high inside $(\alpha, \beta)$) do we re-search it with the full window $[-\beta, -\alpha]$.
 
 ```java
-if (moveCount == 0) {
-    // First move: full window search
-    score = -negamax(depth - 1, -beta, -alpha, ply + 1);
+if (i == 0 || !usePVS) {
+    // Principal Variation candidate: full window
+    score = -negamax(state, nextDepth, -beta, -alpha, ply + 1, nextExt);
 } else {
-    // Null-window scout search
-    score = -negamax(depth - 1, -alpha - 1, -alpha, ply + 1);
-    
-    // If the scout fails high, re-search with the full window
-    if (score > alpha && score < beta) {
-        score = -negamax(depth - 1, -beta, -score, ply + 1);
+    // Zero-width scout search: tests only whether move beats alpha
+    score = -negamax(state, nextDepth, -alpha - 1, -alpha, ply + 1, nextExt);
+
+    // Surprise fail-high inside (alpha, beta): re-search with full window
+    if (score > alpha && score < beta && !stopped) {
+        score = -negamax(state, nextDepth, -beta, -alpha, ply + 1, nextExt);
     }
 }
 ```
 
-Because zero-width windows cause immediate cutoffs without exploring alternate branches, PVS eliminates large portions of the sub-tree. In benchmark comparisons at depth 5, PVS reduced total explored nodes by **7.7%** and reduced total search time by **31.7%**.
+**Concrete example:** Suppose move `i = 0` sets `alpha = +40` with `beta = +100`.
+1. For move `i = 1`, PVS tests the null window `[-41, -40]`.
+2. Almost all inferior moves fail low immediately (`<= +40`) after probing 1–2 refutations.
+3. In Depth-5 controlled benchmarks, PVS reduced total nodes by **7.7%** and wall-clock time by **31.7%**.
 
 ### 2.2 Aspiration Windows
-For depths $d \ge 4$, rather than starting the root search with $[-\infty, +\infty]$, the engine initializes the search window around the score obtained from the previous depth $S_{d-1}$:
+For depths $d \ge 4$, we already know the previous iteration's root score $S_{d-1}$. Instead of opening with $[-1{,}000{,}000, +1{,}000{,}000]$, the root narrows the initial search window:
 
-$$[\alpha, \beta] = [S_{d-1} - \Delta, S_{d-1} + \Delta], \quad \Delta = 120 \text{ centipawns}$$
+$$[\alpha, \beta] = [S_{d-1} - \Delta, \; S_{d-1} + \Delta], \qquad \Delta = 120 \text{ centipawns}$$
 
-If the search score stays within bounds, pruning efficiency improves significantly. If a fail-low ($\le \alpha$) or fail-high ($\ge \beta$) occurs, the window is expanded back to $[-\infty, +\infty]$ for a full re-search.
+* $S_{d-1}$: Final minimax root score from Depth $d - 1$.
+* $\Delta$: Half-width (`120` cp, roughly 38% of a White soldier).
 
-### 2.3 Quiescence Search & Tactical Safeguards
-Evaluating leaf nodes statically triggers the **Horizon Effect**: an engine might evaluate a board position right before an inevitable counter-capture, falsely assessing a material advantage.
+If the true score falls inside $(\alpha, \beta)$, tighter bounds prune far more aggressively. On any fail-low (`score <= alpha`) or fail-high (`score >= beta`), the root widens immediately to `[-\text{INFINITY}, +\text{INFINITY}]` and re-searches that depth cleanly.
 
-`QuiescenceSearch.java` resolves this by extending the search beyond depth 0, strictly examining tactical moves (captures and King escape threats) up to a safety depth of 6 plies:
+### 2.3 Guarded Late Move Reductions (LMR)
+Moves sorted late in an ordered list rarely beat the first move. For `depth >= 3` and `i >= 3`, late **quiet** moves are tested at reduced depth first:
 
-1. **Stand-Pat Cutoff:** The static evaluation represents a baseline lower bound. If $\text{standPat} \ge \beta$, the node fails high immediately: the opponent would not allow this line.
-2. **Dynamic Delta Pruning (Phase 16):** Instead of a fixed static margin (`400` cp), `QuiescenceSearch` computes `maxPawnGain = Math.max(whitePiece + whiteCaptured, blackPiece + blackCaptured)` (`514 cp` with Phase 17 weights) and sets `effectiveDelta = Math.max(400, maxPawnGain + 200)` (`714 cp`), ensuring high-value pawn captures are never erroneously pruned.
-3. **Tactical Bypass, `qsPly == 0` Escape Extension & Hard-Deadline Cancellation:** Delta Pruning is strictly bypassed whenever:
-   * The King is within 2 steps of an escape square (`MIN_DISTANCE_TO_ESCAPE[kingSq] <= 2`).
-   * The King is under active capture threat (`isKingThreatened == true`).
-   Additionally, at root QS ply (`qsPly == 0`), quiet King moves reaching `MIN_DISTANCE_TO_ESCAPE[to] <= 2` are included without triggering QS tree explosion, and QS nodes poll `hardDeadlineMs` / `coordinator.stopped` every `1024` nodes (`(qsNodes & 1023) == 0`).
+$$R = \text{clamp}\!\left(1, \; d - 2, \; \left\lfloor 0.75 + \frac{\ln(d) \cdot \ln(i)}{2.25} \right\rfloor\right)$$
 
-### 2.4 Singular Tactical Extensions in PVS
-Standard Minimax suffers from the uniform horizon effect, failing to calculate combinations that resolve 1 ply beyond the fixed iteration depth $D$. Meanwhile, MCTS naturally searches deep (15–30 plies) along forced tactical lines because visits accumulate on the best path.
+* $d$: Remaining depth at the current node.
+* $i$: Move index in the sorted move list (`i >= 3`).
 
-To bridge this gap without tree explosion, `SearchEngine.java` and `ParallelSearchEngine.java` incorporate **Singular Tactical Extensions**:
-* At interior nodes in `negamax()` (when `extensions < 1`, `depth > 0`, and `ply < MAX_DEPTH - 2`), remaining depth is extended by $+1$ ply (`nextDepth = depth` instead of `depth - 1`) if:
-  * The active side has only 1 legal move (`numMoves == 1`), OR
-  * Near the horizon (`depth <= 2`), Black faces a White King outside the Throne with exactly `1` open escape corridor (`TacticalCutoffs.countKingEscapeCorridors == 1`), OR White faces imminent King custodian danger (`WhiteHeuristics.evaluateKingVulnerability >= 4`).
-* **Cumulative Extension Cap:** Strictly capped at `extensions < 1` (at most `+1` ply extension per branch) to prevent search tree explosion while resolving forced tactical rescues cleanly.
+**Mandatory King-Proximity Safety Guard:** LMR **never** reduces a move (`R = 0`) when any tactical risk exists:
+* The move moves the **King** or executes a **capture**.
+* The King is currently threatened (`kingThreatenedAtEntry`) or steps within escape-corridor danger after the move.
+* A singular tactical extension is active (`nextExt > extensions`).
 
-### 2.5 $O(1)$ Score-Bounded Analytic Mate Cutoffs (`TacticalCutoffs.java`)
-Deep tree search is redundant when the terminal outcome can be mathematically proven at the root or shallow plies. `TacticalCutoffs.java` evaluates geometric primitives in $O(1)$ time:
-1. **1-Ply Win Verification:** If the King can slide to any of the 16 escape squares or 4 corners in 1 move, White immediately wins (`WIN_SCORE - 1`). If Black can surround and capture the King in 1 move, Black immediately wins.
-2. **2-Ply Escape Forks:** If White can move to a square that simultaneously opens $\ge 2$ unblockable escape rays (`SAFE_FORKS`), Black cannot intercept both on the next turn, guaranteeing victory in 3 plies (`WIN_SCORE - 3`).
-3. **Instant Action Dispatch:** If an analytic win or forced defense is detected at the root, the search returns the winning move in **1–5 ms**, bypassing millions of node expansions and saving 100% of the clock budget.
+If a reduced scout beats `alpha`, the engine immediately re-searches that move at full depth (`nextDepth`) before concluding.
 
-### 2.6 Dynamic Effective Branching Calibration ($b_{\text{eff}}$)
-Iterative deepening soft cutoffs rely on predicting the time required for iteration $d+1$:
+### 2.4 Singular Tactical Extensions
+Fixed-depth trees can miss forced tactics occurring 1 ply past the horizon. At interior nodes where `depth > 0`, `extensions < 1`, and `ply < MAX_DEPTH - 2`, `SearchEngine` and `ParallelSearchEngine` extend remaining depth by `+1` ply (`nextDepth = depth` instead of `depth - 1`) if:
+1. **Single Legal Reply:** The active side has only 1 legal move (`numMoves == 1`), **or**
+2. **Horizon King Crisis (`depth <= 2`):** Either Black faces a King outside the Throne with exactly `1` open escape corridor (`TacticalCutoffs.countKingEscapeCorridors == 1`), **or** White faces imminent custodian King danger (`WhiteHeuristics.evaluateKingVulnerability >= 4`).
+
+The cumulative extension cap (`extensions < 1`, max `+1` ply along any path) prevents exponential search explosion while resolving forced tactical sequences cleanly.
+
+### 2.5 Quiescence Search & Dynamic Delta Pruning (`QuiescenceSearch.java`)
+**The Horizon Effect:** If search stops at Depth 0 right after White captures a pawn, a static evaluation scores White ahead even if Black captures White's King on the very next ply.
+
+**Quiescence Search (QS)** continues past Depth 0 searching **strictly tactical moves** up to `MAX_QS_DEPTH = 6`:
+1. **Stand-Pat Fail-Soft Bound:** Evaluates static score (`standPat`). If `standPat >= beta`, returns `standPat` directly (assuming the side to move can refuse bad trades).
+2. **Dynamic Delta Pruning (`DELTA_MARGIN = 400`):** Instead of a rigid static margin, QS computes the largest single-pawn swing under the active weights:
+   $$\text{maxPawnGain} = \max\bigl(w_{\text{whitePiece}} + w_{\text{whiteCaptured}}, \; w_{\text{blackPiece}} + w_{\text{blackCaptured}}\bigr)$$
+   With the frozen weights (`316 + 198 = 514 cp`), `effectiveDelta = Math.max(400, maxPawnGain + 200) = 714 cp`. If `standPat + effectiveDelta < alpha`, quiet-capture branches are pruned fail-soft (`return standPat + effectiveDelta`).
+3. **Tactical Bypass & `qsPly == 0` Escape Extension:** Delta pruning is turned **off** whenever `MIN_DISTANCE_TO_ESCAPE[kingSq] <= 2` (with King off Throne) or `isKingThreatened == true`. Additionally, strictly at root QS (`qsPly == 0`), quiet King slides ending at `MIN_DISTANCE_TO_ESCAPE[to] <= 2` are included to block escape horizon blindness without triggering QS tree blowup at `qsPly >= 1`.
+4. **Full Tactical Sorting & Clock Poll:** `sortTacticalMoves` insertion-sorts all candidate tactical moves in place inside preallocated `qsScoreStack[qsDepth]` (`win > multi-capture > single capture > King advance/evasion > escort`), and checks `hardDeadlineMs` / `coordinator.stopped` every `1024` nodes (`(qsNodes & 1023) == 0`).
+
+### 2.6 $O(1)$ Score-Bounded Analytic Cutoffs (`TacticalCutoffs.java`)
+Before expanding nodes at the root or interior tree plies, `TacticalCutoffs.detectForcedTacticalMate(state, ply)` verifies three exact rules in constant $O(1)$ time:
+1. **White 1-Ply Escape:** On White's turn, if the King is outside `e5` and `hasImmediateKingEscape` detects $\ge 1$ unobstructed ray to `IS_WIN_SQUARE_FOR_KING`, return `WIN_SCORE - (ply + 1)`.
+2. **Black 1-Ply King Capture:** On Black's turn, if `hasImmediateKingCapture` detects any legal Black move capturing the King in 1 turn, return `WIN_SCORE - (ply + 1)`.
+3. **Black Facing Unblockable 2-Corridor Fork:** On Black's turn with no 1-move capture, if the King outside `e5` commands `countKingEscapeCorridors >= 2`, Black can intercept at most 1 ray; White wins on the next ply, returning `-(WIN_SCORE - (ply + 2))`.
+
+On any forced root win, the engine dispatches in **0–6 ms**, saving nearly 100% of the turn clock. *(Finding 1-move **setups** toward 2-corridor forks is separate and scored inside `WhiteHeuristics.computeKingSafeForks`.)*
+
+---
+
+## 3. Dynamic Effective Branching & Move Ordering
+
+### 3.1 Dynamic Effective Branching Calibration ($b_{\text{eff}}$)
+Iterative Deepening must predict whether Depth $d+1$ has enough time left based on Depth $d$'s duration $T_d$:
 
 $$T_{d+1} \approx T_d \times b_{\text{eff}}$$
 
-Rather than assuming a static branching constant (which can lead to timeouts or under-utilized time budgets), `SearchEngine.java` and `ParallelSearchEngine.java` update the empirical effective branching factor via exponential smoothing from previous depth durations ($d \ge 3$):
+Static branching constants either waste clock on forced endgames or cause timeouts during wide middlegames. Starting at $d \ge 3$, `SearchEngine` and `ParallelSearchEngine` calibrate $b_{\text{eff}}$ via exponential smoothing:
 
-$$b_{\text{eff}} \leftarrow 0.65 \, b_{\text{eff}} + 0.35 \cdot \text{clamp}\left(2.2, \, 3.5, \, \frac{T_d}{T_{d-1}}\right)$$
+$$b_{\text{eff}} \leftarrow 0.65 \, b_{\text{eff}} + 0.35 \cdot \text{clamp}\!\left(2.2, \; 3.5, \; \frac{T_d}{T_{d-1}}\right)$$
 
-* When pruning is highly effective ($T_d / T_{d-1} \approx 2.2$), $b_{\text{eff}}$ decays smoothly, letting the engine launch deeper iterations that static thresholds would reject.
-* When tactical branching flares up ($T_d / T_{d-1} \ge 3.5$), $b_{\text{eff}}$ rises toward `3.5`, preventing the engine from starting an iteration that cannot cover at least 50% of projected depth time.
+* $T_d, T_{d-1}$: Measured durations of the last two completed depths.
+* On forced tactical endgames where move ordering prunes heavily ($T_d / T_{d-1} \approx 2.2$), $b_{\text{eff}}$ decreases toward `2.2`, allowing deeper plies.
+* When branching widens ($T_d / T_{d-1} \ge 3.5$), $b_{\text{eff}}$ rises toward `3.5` so the soft cutoff triggers safely at `82%` of allocated time.
 
----
+### 3.2 Five-Tier Move Ordering Cascade (`MoveOrderer.java`)
+Alpha-beta reaches $O(b^{d/2})$ best-case efficiency only when strong moves are searched first:
 
-## 3. The Move Ordering Cascade
-
-The efficiency of $\alpha$-$\beta$ pruning depends entirely on move ordering. In the theoretical best case where the strongest move is evaluated first, $\alpha$-$\beta$ reduces the effective branching factor from $b$ to $\sqrt{b}$, doubling the reachable search depth.
-
-`MoveOrderer.java` scores and sorts candidate moves across five hierarchical tiers:
-
-| Tier | Move Classification | Score Weight | Description |
+| Tier | Move Classification | Score Priority | Description & Purpose |
 | :---: | :--- | :--- | :--- |
-| **1** | **Transposition Table Move** | `1,000,000` | Best move stored from a prior shallow search or PV node |
-| **2** | **Winning Moves** | `900,000` | Immediate King escape to perimeter or King capture |
-| **3** | **Custodian Captures** | `500,000 + 100,000 * count` | Capturing 1, 2, or 3 opponent soldiers |
-| **4** | **Killer Moves** | `100,000` / `80,000` | Quiet moves that triggered $\beta$-cutoffs at the same ply |
-| **5** | **History Heuristic** | $0 \dots 50,000$ | Table tracking successful cutoff frequency: `history[from][to] += depth * depth` |
+| **1** | **Transposition Table Move** | `1,000,000` | Best move cached from prior depth or transposition |
+| **2** | **Winning Moves** | `900,000` | King sliding directly to an escape square (`IS_WIN_SQUARE_FOR_KING`) |
+| **3** | **Custodian Captures** | `850,000` (King) / `500,000` + `100,000 * count` | `SCORE_CAPTURE_KING` (`850k`) or capturing 1–3 enemy pawns |
+| **4** | **Killer Moves** | `100,000` / `80,000` | Quiet moves that caused recent beta cutoffs at the same ply |
+| **5** | **History & King Advance** | `0 .. 50,000` + King bonuses | `history[from][to] += depth * depth`, plus `(distFrom - distTo) * 4,000` escape advance and `slideDist * 500` King slide bonuses |
 
-### 3.1 On-Demand Lazy Move Selection
-Sorting 30 to 60 moves upfront with an $O(N \log N)$ or $O(N^2)$ algorithm wastes clock cycles at cut-nodes, where the very first move triggers a $\beta$-cutoff over 80% of the time.
+* **Lazy On-Demand Selection (`selectBest`):** Rather than sorting all 50 moves upfront ($O(N^2)$), `scoreMoves` scores moves in one linear pass $O(N)$, and `selectBest(moveIndex)` scans only `[moveIndex .. numMoves - 1]` to swap the best remaining move into slot `moveIndex`. Because move `0` or `1` triggers a beta cutoff over 80% of the time at cut-nodes, $>90\%$ of sorting work disappears.
+* **Inter-Turn Persistence (`prepareNextSearch()`):** Between turns, history scores age by half (`>>>= 1`) and killer slots shift down by 2 plies (`killerMoves[p] = killerMoves[p + 2]`), retaining tactical refutation context across the match.
+* **Root Minimax Sorting (`sortRootByScores`):** After each finished IDS depth, root moves are sorted by exact minimax scores so Depth $d+1$ preserves exact PV stability.
 
-The engine uses on-demand lazy selection (`selectBest`):
-1. `scoreMoves()` calculates priority scores for all moves in a single linear pass $O(N)$.
-2. Instead of sorting the whole array, the search loop calls `selectBest(moveIndex)`, which scans the remaining unsorted elements, identifies the highest-scoring move, and swaps it into position `moveIndex`.
+### 3.3 Root Anti-Hanging Move Tie-Breaker (`leavesFriendlyPieceHanging`)
+Near-equal root candidates (within `ANTI_HANGING_TIE_TOLERANCE = 30` cp of `bestScoreThisDepth`) can hide 1-ply hanging piece blunders (*en prise*).
 
-If move 0 or 1 causes a cutoff, the remaining 40+ candidate moves are never sorted, eliminating over 90% of move-ordering overhead at cut-nodes.
-
-### 3.2 Root Anti-Hanging Move Tie-Breaker
-At the root of the search, multiple candidate moves often return very similar minimax scores ($\Delta \le 30$ cp, `ANTI_HANGING_TIE_TOLERANCE = 30`). However, quiet positional moves may leave a friendly piece tactically exposed (*en prise*) to immediate custodian capture on the very next ply.
-
-To avoid tactical blunders without false positives on pre-existing threats, `leavesFriendlyPieceHanging(rootState, move)` uses a zero-allocation `ThreadLocal<HangingContext>` and 64-bit threatened-square bitmasks (`maskLo`/`maskHi`) to compare pre-move vs. post-move threats (`postMask & ~preMask`, plus whether the moved piece itself hangs):
-* If the highest-scoring candidate leaves a friendly piece hanging and a non-hanging alternative within $\Delta \le 30$ cp passes a 1-ply null-window verification (`-negamax(depth - 1, -threshold, -(threshold - 1))`), the engine selects the tactically secure move.
-* This tie-breaker dramatically reduces piece blunders in equal or slightly superior endgames.
+`leavesFriendlyPieceHanging(rootState, move)` detects new threats with zero heap allocations using `ThreadLocal<HangingContext>` and two 64-bit bitmasks (`maskLo`, `maskHi` covering 81 squares):
+1. Marks all friendly pieces threatened **before** the candidate move (`preMask`).
+2. Plays the move temporarily and marks all friendly pieces threatened **after** (`postMask`, plus any 1-ply opponent win).
+3. Flags the move only if the moved piece itself hangs (`hungMoved`) or a previously safe friendly piece becomes newly exposed (`postMask & ~preMask != 0`), ignoring unrelated pre-existing threats.
+4. When the top move flags as hanging, the root tests non-hanging candidates within `30` cp using a 1-ply null-window verification search around `threshold = bestScoreThisDepth - 30` (`-negamax(depth - 1, -threshold, -(threshold - 1))`) and picks the safest verified option.
 
 ---
 
-## 4. Two-Fold Repetition & Graph History Interaction (GHI)
+## 4. Two-Fold Repetition, Capture Resets, and GHI Safety
 
-According to Ashton Tablut tournament rules, repeating the exact same board position **twice** results in an immediate draw.
+Under Ashton Tablut rules, repeating the exact same board state **twice** causes a draw.
 
-### 4.1 Game History vs. Search Path
-The engine tracks state history on two distinct levels:
-* `gameHistory[]`: Board hashes from real match turns played on the referee server.
-* `searchPath[]`: Board hashes generated along the active search branch from the root to the current ply.
+### 4.1 Tracking History & Irreversible Capture Reset (`lastCapturePly`)
+The engine checks two Zobrist hash logs: `gameHistory[]` (real server moves) and `searchPath[]` (active recursive branch). Because capturing a piece reduces total piece count permanently, no position before a capture can ever repeat later.
 
-If the current state's Zobrist hash matches an entry in `gameHistory` or an ancestor state in `searchPath`, the evaluation returns `DRAW_SCORE = 0`.
+Tracking `lastCapturePly` along the recursion lets `isRepetition` skip `gameHistory` whenever `lastCapturePly > 0` and scan `searchPath` strictly from `lastCapturePly` onward.
 
-### 4.2 GHI Transposition Safety
-Graph History Interaction (GHI) occurs when a position can be reached via multiple distinct transposition paths, one of which contains a repetition while another does not. 
+### 4.2 Graph History Interaction (GHI) Transposition Safety
+**The GHI problem:** Position $P$ can be reached by two different transpositions: Path $A$ cycles back to an ancestor state (so $P$ evaluates as a draw), whereas Path $B$ is cycle-free (where $P$ is a forced win). Storing Path $A$'s cyclic draw score inside the global Transposition Table would poison Path $B$.
 
-If a search node evaluates to a draw due to a cyclic repetition along its current search branch, storing that `0.0` score into the global Transposition Table would poison the cache: subsequent probes from non-cyclic paths would mistakenly evaluate the position as a forced draw.
-
-To guarantee correctness, `SearchEngine.java` maintains a `repetitionEventCounter`. If a repetition occurs within a subtree, the engine flags the evaluation as path-dependent and **bypasses storing the result into the Transposition Table**, maintaining absolute cache integrity.
+**The safeguard:** `SearchEngine` and `ParallelSearchEngine` increment `repetitionEventCounter` whenever a repetition occurs. Before saving an entry to the Transposition Table, each node verifies `repetitionEventCounter == repAtEntry`. If any cycle occurred inside its subtree, the score is marked path-dependent and **skipped from TT storage**.
 
 ---
 
-## 5. Two-Slot Bucket Transposition Table Integration
+## 5. Time Control Integration & 2-Slot Transposition Table
 
-In Phase 13, the Transposition Table architecture was expanded to a **2-Slot Bucket** layout per hash index, scaled to **$2^{23}$ entries (134 MB)**:
-* **Slot 0 (Depth-Preferred):** Stores deep, high-effort minimax evaluations. An entry is only replaced if the new evaluation has equal or greater depth ($d_{\text{new}} \ge d_{\text{old}}$) or if the existing entry belongs to an older search generation (`tableAge`).
-* **Slot 1 (Always-Replace Fallback):** Overwritten unconditionally on every write collision, capturing local tactical transpositions and shallow horizon changes without overwriting deep strategic nodes.
+### 5.1 Two-Tier Time Management & Partial-Depth Adoption
+* **Allocated Budget:** `allocatedTimeMs = timeoutMs * 0.96` (`57.6s` on a `60s` clock), leaving a `4%` safety margin (`2.4s`) for thread joins and TCP socket framing.
+* **Tier 1 (Soft Cutoff at 82%):** Between depths, if `elapsed >= 0.82 * allocatedTimeMs` **and** `elapsed + 0.50 * (T_d * b_eff) > allocatedTimeMs`, Depth $d+1$ does not start.
+* **Tier 2 (Hard Cutoff at 96%):** Every `4096` nodes (`(nodesVisited & 4095) == 0`), the search tests `System.currentTimeMillis() >= hardDeadlineMs` and sets `stopped = true`.
+* **Verified Partial-Depth Root Adoption:** If the hard deadline interrupts Depth $d+1$ **after** `rootMoves[0]` completed and a non-hanging candidate achieved a full in-window PVS score (`alpha < bestScoreThisDepth < beta`), the engine safely adopts that deeper improvement instead of discarding partial work.
 
-Probing checks Slot 0 first; on a miss, it probes Slot 1. This 2-slot hierarchy prevents cache thrashing and increases effective TT hit rates by over 18% during deep iterative deepening searches.
-
----
-
-## 6. Phase 15 Search & Move Ordering Hardening
-
-In the final pre-freeze optimization phase, several critical synchronization and pruning improvements were integrated:
-
-### 6.1 Multi-Threaded Best-Worker Adoption (`chooseBestWorker`)
-Because Lazy SMP helper threads start with staggered depths (`1 + threadId % 2`) and root move permutations, a helper worker can occasionally complete depth $d+1$ before the master thread finishes depth $d+1$ when the search clock expires. `ParallelSearchEngine` evaluates all workers on join and adopts the result from the thread that achieved the deepest completed depth or found the fastest forced mate.
-
-### 6.2 Root Move Sorting by Minimax Scores (`sortRootByScores`)
-At the end of each completed IDS depth $d$, root candidate moves are sorted in descending order of their depth-$d$ minimax scores. This guarantees that depth $d+1$ explores moves in true minimax priority, maximizing PVS null-window cutoffs and eliminating move instability.
-
-### 6.3 King Escape-Advance Move Ordering Bonus
-In `MoveOrderer.scoreMove`, quiet King moves that decrease `MIN_DISTANCE_TO_ESCAPE[to] < MIN_DISTANCE_TO_ESCAPE[from]` receive a dynamic priority bonus of `+(distFrom - distTo) * 4_000`, accelerating alpha-beta cutoffs on King escape breakouts.
-
-### 6.4 Full Tactical Sorting in Quiescence Search
-Replaced single best-move extraction in `QuiescenceSearch.java` with a complete in-place insertion sort over `qsScoreStack[qsDepth]`, prioritizing immediate wins, multi-captures, single captures, King escape advances, and escorts.
-
-### 6.5 Irreversible Capture Repetition Optimization (`lastCapturePly`)
-Because piece captures permanently alter piece count, positions before a capture can never repeat under Ashton Tablut rules. Tracking `lastCapturePly` down the search tree allows skipping `gameHistory` checks entirely whenever `lastCapturePly > 0`, checking only `searchPath[lastCapturePly .. ply - 1]`.
-
----
-
-## 7. Phase 16 & 17 Search Recalibration & Freeze Status
-
-Final search recalibrations were integrated and verified across all **12 pipeline regression suites** (**8 core certification suites**, **17 test classes total**, including `Phase16RecalibrationTest.java`):
-
-1. **LMR King-Proximity Guard:** Late Move Reductions (`R = clamp(1, d - 2, floor(0.75 + ln(d)*ln(i)/2.25))`) never reduce quiet moves when the King is threatened or near perimeter escapes, preventing tactical oversights while preserving Depth 13–18 throughput at 60s/move.
-2. **Forced-Loss Protection in `isBetterWorkerResult`:** Helper-worker adoption refuses to overwrite a deeper forced-loss detection with a shallower search result, while preferring an equal-depth non-loss heuristic score over a forced-loss line and favoring lines that delay unavoidable mates longer.
-3. **Zero-Centered Contempt / Draw Evaluation (`HeuristicEvaluation.evaluateDraw`):** Repetition draws are scored relative to `computeInitialWhiteBias(weights)` plus a material-imbalance contempt term (with exact Negamax sign inversion), preventing asymmetric static bias from distorting draw avoidance or fortress holding.
-4. **82% Predictive Soft Cutoff & Verified Partial-Depth Root Adoption:** With `timeSafetyRatio = 0.96` (`57.6s` on a `60s` clock), iterative deepening only triggers an early soft cutoff once `elapsed >= 82%` of the budget AND remaining time cannot cover `50%` of projected next-ply duration (`elapsed + projected * 0.50 > allocated`). If the hard deadline fires mid-iteration after `rootMoves[0]` has finished and a non-hanging candidate achieved a complete in-window PVS score (`alpha < score < beta`), the engine safely adopts that deeper improvement instead of discarding partial work.
-
-With Phase 17 complete and verified, all search and pruning algorithms are **permanently frozen** for competition deployment.
+### 5.2 2-Slot Bucket Transposition Table (`2^23` Entries / 134 MB)
+The shared Transposition Table organizes $2^{23}$ (`8,388,608`) entries into $2^{22}$ two-slot buckets:
+* **Slot 0 (`2 * b`, Depth-Preferred):** Keeps deeper nodes; replaced only when `depth >= oldDepth` or stale (`oldAge != currentAge`). Displaced entries demote to Slot 1.
+* **Slot 1 (`2 * b + 1`, Always-Replace):** Retains recent local transpositions without evicting deep strategic nodes. Probing inspects Slot 0 first, then Slot 1, normalizing mate distances (`WIN_THRESHOLD` adjustment via `scoreToTt`/`scoreFromTt`) relative to search `ply`.

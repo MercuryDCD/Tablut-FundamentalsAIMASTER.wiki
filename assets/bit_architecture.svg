@@ -44,21 +44,21 @@
 <text x="46" y="322" fill="#8b949e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.2">encode(from, to) = (from &amp; 0x7F) | ((to &amp; 0x7F) &lt;&lt; 7)   ·   NULL_MOVE = 0   ·   Valid range: 0..80 (fits in 7 bits: 0..127)</text>
 <rect x="28" y="350" width="864" height="184" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1.2"/>
 <text x="46" y="375" fill="#34d399" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">3. 64-Bit Transposition Table Entry (tableData) &amp; Hyatt Lockless XOR (VarHandle Opaque)</text>
-<rect x="46.0" y="394" width="307.5" height="50" rx="5" fill="#7c2d12" stroke="#f97316" stroke-width="1.4"/>
-<text x="199.8" y="415" text-anchor="middle" fill="#ffedd5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Score (signed)</text>
-<text x="199.8" y="433" text-anchor="middle" fill="#ffedd5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">24 bits · 63..40</text>
-<rect x="357.5" y="394" width="204.0" height="50" rx="5" fill="#1e3a8a" stroke="#3b82f6" stroke-width="1.4"/>
-<text x="459.5" y="415" text-anchor="middle" fill="#dbeafe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Best Move</text>
-<text x="459.5" y="433" text-anchor="middle" fill="#dbeafe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">16 bits · 39..24</text>
-<rect x="565.5" y="394" width="100.5" height="50" rx="5" fill="#065f46" stroke="#10b981" stroke-width="1.4"/>
-<text x="615.8" y="415" text-anchor="middle" fill="#d1fae5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Depth</text>
-<text x="615.8" y="433" text-anchor="middle" fill="#d1fae5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">8b · 23..16</text>
-<rect x="670.0" y="394" width="100.5" height="50" rx="5" fill="#581c87" stroke="#a855f7" stroke-width="1.4"/>
-<text x="720.2" y="415" text-anchor="middle" fill="#f3e8ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Flags</text>
-<text x="720.2" y="433" text-anchor="middle" fill="#f3e8ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">8b · 15..8</text>
-<rect x="774.5" y="394" width="100.5" height="50" rx="5" fill="#334155" stroke="#94a3b8" stroke-width="1.4"/>
-<text x="824.8" y="415" text-anchor="middle" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Age</text>
-<text x="824.8" y="433" text-anchor="middle" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">8b · 7..0</text>
+<rect x="46.0" y="394" width="100.5" height="50" rx="5" fill="#334155" stroke="#94a3b8" stroke-width="1.4"/>
+<text x="96.2" y="415" text-anchor="middle" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Age</text>
+<text x="96.2" y="433" text-anchor="middle" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">8b · 63..56</text>
+<rect x="150.5" y="394" width="100.5" height="50" rx="5" fill="#581c87" stroke="#a855f7" stroke-width="1.4"/>
+<text x="200.8" y="415" text-anchor="middle" fill="#f3e8ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Flags</text>
+<text x="200.8" y="433" text-anchor="middle" fill="#f3e8ff" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">8b · 55..48</text>
+<rect x="255.0" y="394" width="100.5" height="50" rx="5" fill="#065f46" stroke="#10b981" stroke-width="1.4"/>
+<text x="305.2" y="415" text-anchor="middle" fill="#d1fae5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Depth</text>
+<text x="305.2" y="433" text-anchor="middle" fill="#d1fae5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">8b · 47..40</text>
+<rect x="359.5" y="394" width="204.0" height="50" rx="5" fill="#1e3a8a" stroke="#3b82f6" stroke-width="1.4"/>
+<text x="461.5" y="415" text-anchor="middle" fill="#dbeafe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Best Move</text>
+<text x="461.5" y="433" text-anchor="middle" fill="#dbeafe" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">16 bits · 39..24</text>
+<rect x="567.5" y="394" width="307.5" height="50" rx="5" fill="#7c2d12" stroke="#f97316" stroke-width="1.4"/>
+<text x="721.2" y="415" text-anchor="middle" fill="#ffedd5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">Score (signed)</text>
+<text x="721.2" y="433" text-anchor="middle" fill="#ffedd5" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10" opacity="0.85">24 bits · 23..0</text>
 <rect x="46" y="460" width="418" height="58" rx="8" fill="#0d1117" stroke="#10b981" stroke-opacity="0.55" stroke-width="1.2"/>
 <text x="60" y="481" fill="#34d399" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700">Lockless XOR Verification (VarHandle Opaque)</text>
 <text x="60" y="502" fill="#e6edf3" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11.5">tableLocks[i] = zobristHash ^ tableData[i]</text>

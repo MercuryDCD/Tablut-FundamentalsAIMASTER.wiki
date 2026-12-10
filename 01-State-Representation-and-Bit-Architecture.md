@@ -1,20 +1,30 @@
 # 01 — State Representation & Bit Architecture
 
-A high-performance board game engine lives or dies by the raw execution speed of its board state operations. In Ashton Tablut, where a minimax tree expansion explores tens of millions of positions per second, any memory allocation or non-contiguous data layout introduces CPU cache misses and JVM garbage collection stalls.
+A game-playing engine spends almost all of its CPU time generating moves, testing custodian captures, and rolling back board updates. Because deep search visits tens of millions of positions per second, slow heap memory lookups or object allocations quickly become the main bottleneck.
 
-This document details the internal memory layout, primitive packing strategies, stack-allocated undo invariants, Ashton capture routines, and 64-bit incremental Zobrist hashing implemented in `FastState.java`.
+In Java, allocating objects like `new Board()` or `new Move()` at every recursive call fills up the heap and forces the **Garbage Collector (GC)** to pause execution threads. Under a strict 60-second clock, even one unexpected GC pause risks a timeout forfeit.
+
+This page explains the zero-allocation domain layer across `BoardConstants.java`, `FastState.java`, `Move.java`, `MoveGenerator.java`, `UndoInfo.java`, and `ZobristHash.java`.
 
 ---
 
-## 1. Memory Layout: The Flat 81-Byte Array
+## 1. Flat 81-Byte Memory Layout (`FastState.java` & `BoardConstants.java`)
 
-The engine models the $9 \times 9$ board using a flat, one-dimensional primitive byte array:
+`FastState` stores the board inside a single one-dimensional primitive byte array paired with primitive scalars for instant $O(1)$ counters and rule checks:
 
 ```java
-public final byte[] board = new byte[81];
+public final byte[] board = new byte[81]; // 0..80 (row * 9 + col)
+public byte turn;         // BoardConstants.WHITE_TURN (1) or BLACK_TURN (2)
+public byte kingSquare;   // Direct 0..80 index of the White King
+public byte whiteCount;   // Active White soldiers (0..8)
+public byte blackCount;   // Active Black soldiers (0..16)
+public byte winner;       // WINNER_NONE (0), WHITE (1), BLACK (2), DRAW (3)
+public long zobristHash;  // Incremental 64-bit board fingerprint
 ```
 
-```
+Each square index follows row-major arithmetic `sq = row * 9 + col`, running from `0` (`a1`, bottom-left) to `80` (`i9`, top-right):
+
+```text
    Index = row * 9 + col
 
         a(0)  b(1)  c(2)  d(3)  e(4)  f(5)  g(6)  h(7)  i(8)
@@ -31,17 +41,17 @@ public final byte[] board = new byte[81];
       +-----+-----+-----+-----+-----+-----+-----+-----+-----+
 ```
 
-### 1.1 Architectural Trade-Off: Byte Array vs. 128-Bit Bitboards
-Standard chess engines rely on 64-bit unsigned integers (`uint64_t` / `long`) to represent $8 \times 8$ boards, running bitwise masks and hardware bit-scans (`popcnt`, `tzcnt`) in single CPU clock cycles. 
+### 1.1 Architectural Trade-Off: `byte[81]` vs. 128-Bit Bitboards
+In chess ($8 \times 8 = 64$ squares), engines pack pieces into 64-bit integers (`long`) and scan sliding rays in single CPU instructions (`popcnt`, `tzcnt`).
 
-Ashton Tablut has 81 squares. A single 64-bit word cannot hold the board. Representing 81 squares requires two 64-bit `long` primitives or a 128-bit SIMD vector. In Java, 128-bit bitboard arithmetic requires manually splitting ray-casts across high and low words:
-* Crossing the boundary between square 63 and square 64 introduces extra shifts, masks, and branch instructions.
-* Rook-slide ray casts in Tablut terminate on variable conditions: empty squares, occupied squares, the central Throne (`e5`), and 16 citadel squares whose accessibility depends on the piece's initial camp identity.
+Ashton Tablut has **81 squares**, so a single 64-bit word cannot represent the board. Using two 64-bit `long` words creates split-word overhead:
+* Crossing the boundary between square 63 (`a8` index 63) and square 64 (`b8` index 64) forces extra shifts, masks, and branches along orthogonal rays.
+* Tablut sliding rules depend not only on occupancy, but also on whether the destination belongs to the moving Black pawn's original citadel.
 
-A flat `byte[81]` array completely avoids split-word boundary masking. Total board memory footprint is exactly 81 bytes. Modern x86-64 processors operate on 64-byte L1 cache lines; the entire board occupies less than two consecutive cache lines (128 bytes). Once brought into L1 cache, indexed array reads (`board[sq]`) incur practically zero latency penalty. This layout clocks **85,048,952 nodes per second** in raw move-generation Perft benchmarks.
+By contrast, `byte[81]` uses zero split-word math and occupies just 81 bytes. Because x86-64 CPUs transfer memory in 64-byte **L1 cache lines**, the entire board array sits comfortably inside **two adjacent cache lines** (`128` bytes), giving near-zero latency lookups (`board[sq]`) at **85,048,952 nodes per second** in Depth-4 Perft (`19,159,224` nodes in `0.22s`).
 
-### 1.2 Coordinate Mapping & Precomputed Lookup Tables
-All geometric calculations avoid run-time arithmetic. `BoardConstants.java` precomputes lookups loaded at JVM initialization:
+### 1.2 Precomputed Static Geometry (`BoardConstants.java`)
+To eliminate runtime divisions and geometry checks inside the search loop, `BoardConstants` initializes immutable lookup tables once at JVM startup:
 
 ```java
 public static int coord(int r, int c) { return r * 9 + c; }
@@ -49,20 +59,35 @@ public static int row(int sq)         { return sq / 9; }
 public static int col(int sq)         { return sq % 9; }
 ```
 
-Key static tables include:
-* `IS_CAMP[81]`: Boolean array flagging all 16 camp squares.
-* `CAMP_ID[81]`: Maps coordinates to Camp IDs ($0$: North, $1$: South, $2$: West, $3$: East), or $-1$ for normal board squares.
-* `IS_ESCAPE[81]`: Flags the 16 official perimeter escape squares.
-* `IS_WIN_SQUARE_FOR_KING[81]`: Flags all 20 perimeter target squares (16 escapes + 4 corners).
-* `IS_CAMP_ANVIL[81]`: Identifies camp squares that act as hostile capture barriers for White.
+* **Pieces:** `EMPTY = 0`, `WHITE = 1`, `BLACK = 2`, `KING = 3`; Center Throne: `THRONE = 40` (`e5`).
+* **`IS_CAMP[81]`:** `true` on all 16 camp squares (`d9, e9, f9, e8`, `d1, e1, f1, e2`, `a4, a5, a6, b5`, `i4, i5, i6, h5`).
+* **`CAMP_ID[81]`:** Returns `0` (North), `1` (South), `2` (West), `3` (East), or `-1` for normal squares.
+* **`IS_ESCAPE[81]`:** `true` on the 16 official perimeter escape squares.
+* **`IS_WIN_SQUARE_FOR_KING[81]`:** `true` on all 20 non-camp perimeter squares (16 escapes + 4 corners `a1, i1, a9, i9`).
+* **`IS_CAMP_ANVIL[81]`:** `true` on the 12 non-entrance camp squares acting as capture walls for White (excluding `a5, i5, e1, e9`).
+* **`MIN_DISTANCE_TO_ESCAPE[81]`:** True minimum Manhattan distance from each square strictly to the 20 legal win squares.
+* **`SQUARE_NAME[81]`:** Preformatted algebraic names (`SQUARE_NAME[40] == "e5"`).
 
 ---
 
-## 2. 32-Bit Primitive Move Packing
+## 2. Ray-Cast Move Generation (`MoveGenerator.java`)
 
-Heap allocations are strictly prohibited inside the search loop. Creating a `new Move(from, to)` object at each branch creates millions of transient allocations per second, triggering JVM garbage collection pauses that result in instant timeout forfeits.
+Tablut pieces slide orthogonally like rooks across empty squares. `MoveGenerator.generateMoves(state, moveList, offset)` writes all legal moves into a preallocated `int[MAX_MOVES]` array (`MAX_MOVES = 256`; typical branching factor is `30–60`, strictly under `150` max legal moves).
 
-Instead, every move is encoded into a primitive 32-bit `int` (`Move.java`), matching our zero-allocation memory layout alongside `byte[81]` and the 64-bit Transposition Table entry:
+For every square holding an active piece, the generator scans four orthogonal directions (`East +1`, `West -1`, `North +9`, `South -9`):
+* **White (`WHITE` or `KING`):** The ray advances until it hits the board edge, any occupied square (`board[target] != EMPTY`), `THRONE` (`e5`), or any camp square (`IS_CAMP[target]`).
+* **Black (`BLACK`):** `scanBlackRay` records `fromCampId = CAMP_ID[sq]` and checks each destination square:
+  * If `targetCampId == -1` (normal board square), the move is legal and the ray continues.
+  * If `targetCampId != -1` and `fromCampId == targetCampId`, the Black pawn is still sliding inside its own **starting camp**—legal, so the move is emitted and the ray continues.
+  * If `targetCampId != -1` and `fromCampId != targetCampId` (either the pawn started outside `-1`, or reached a different citadel), the square is forbidden and the ray terminates (`break`).
+
+Notice that because `FastState` enforces the same rule on every move, a Black soldier that leaves its camp (`fromCampId == -1`) can never step onto or slide through any citadel again.
+
+---
+
+## 3. Packing a Move into One 32-Bit Integer (`Move.java`)
+
+Every board coordinate ranges from `0` to `80`, which fits in **7 bits** ($2^7 = 128 > 80$). A complete move therefore requires only 14 bits total and fits inside one primitive 32-bit `int` passed by value in CPU registers:
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/assets/bit_architecture.svg" alt="Zero-Allocation Memory Layout and Primitive Bit-Packing" width="100%"/>
@@ -71,7 +96,7 @@ Instead, every move is encoded into a primitive 32-bit `int` (`Move.java`), matc
 ```java
 public final class Move {
     public static final int NULL_MOVE = 0;
-    private static final int COORD_MASK = 0x7F; // 7 bits can hold values 0..127
+    private static final int COORD_MASK = 0x7F; // 7 bits (0..127)
 
     public static int encode(int from, int to) {
         return (from & COORD_MASK) | ((to & COORD_MASK) << 7);
@@ -87,18 +112,21 @@ public final class Move {
 }
 ```
 
-Bitwise masking and shifting extract origins and destinations with zero memory allocation.
+* Bits `0..6` (7 bits): `from` square (`0..80`).
+* Bits `7..13` (7 bits): `to` square (`0..80`).
+* Bits `14..31`: unused (`0`), reserving upper bits without affecting 16-bit Transposition Table storage (`move & 0xFFFF`).
+* Debugging helpers `Move.toUci(move)` (`"e4e3"`) and `Move.toString(move)` (`"e4->e3"`) format strings only outside hot search loops.
+
+**Concrete bit-packing example:** Moving the King from `e5` (`sq = 40`) to `e4` (`sq = 31`):
+1. `from = 40` (`0101000`₂) fills bits `0..6`.
+2. `to = 31` (`0011111`₂) shifts left 7 bits into bits `7..13`: `31 << 7 = 3968`.
+3. Bitwise OR yields `40 | 3968 = 4008` (`0x0FA8`), recovered via `4008 & 0x7F = 40` and `(4008 >>> 7) & 0x7F = 31`.
 
 ---
 
-## 3. Zero-Allocation Make / Unmake Cycle
+## 4. Zero-Allocation Make and Unmake (`UndoInfo.java`)
 
-Tree search traverses down branches by mutating the state in-place, then unwinds mutations upon returning. Copying the entire 81-byte board state before every recursive call consumes unnecessary memory bandwidth.
-
-The engine uses an in-place mutation and rollback model orchestrated by `UndoInfo.java`.
-
-### 3.1 Stack-Allocated `UndoInfo` Struct
-Each search ply maintains a preallocated `UndoInfo` instance on a search stack. The struct captures every delta required to revert board state back to its exact pre-move condition:
+Copying an 81-byte array at millions of tree nodes wastes memory bandwidth. Instead, `SearchEngine` maintains **one single mutable `FastState`** and a stack of `MAX_DEPTH` preallocated `UndoInfo` structs—one struct per search ply:
 
 ```java
 public final class UndoInfo {
@@ -121,7 +149,7 @@ public final class UndoInfo {
 }
 ```
 
-A single orthogonal move in Ashton Tablut can capture at most 3 enemy pieces simultaneously (one along the movement ray and two laterally against perpendicular anvils). An array size of 3 covers all legal board configurations without dynamic reallocation.
+**Why is the capture array size capped at 3?** When a piece slides along an orthogonal ray and stops on square `to`, the square behind it along the motion ray was empty. Thus, the moved piece can flank enemies in at most three orthogonal directions: straight ahead and to its left and right. Capturing more than 3 pieces in one Ashton move is geometrically impossible.
 
 ```mermaid
 ---
@@ -158,27 +186,25 @@ flowchart TD
 
 ---
 
-## 4. Ashton Capture Rules & Barrier Anvils
+## 5. Ashton Capture Rules in `FastState.java`
 
-Capturing in Tablut is active and custodian: a piece must be sandwiched between two hostile entities as the direct result of a move. Moving voluntarily between two opposing pieces is completely safe.
+Captures in Ashton Tablut are **active** and **custodian**: moving voluntarily between two opposing pieces is safe, while actively sandwiching an enemy piece directly adjacent to your landing square `to` captures it.
 
-### 4.1 Hostile Barriers: Citadels and Throne
-Squares other than pieces can act as capture anvils:
-* **The Empty Throne (`e5`):** Acts as a hostile capture barrier for both White and Black. A White soldier can capture a Black soldier by pinning it against the empty Throne. A Black soldier can capture a White soldier in the exact same manner.
-* **The Citadels (Camps):** All 16 camp squares act as capture anvils for Black. For White, however, Ashton rules specify an asymmetry: the four camp entry points (`a5, i5, e1, e9`) do not act as anvils for White captures. White can only use non-entrance camp squares (`IS_CAMP_ANVIL[sq] == true`) to sandwich Black pieces.
+### 5.1 Hostile Anvils (Barriers)
+After landing on `to`, `FastState` inspects `opp1 = to + step` and `opp2 = to + 2 * step` along all 4 steps (`+1, -1, +9, -9`):
+* **Empty Throne (`e5`):** Acts as a hostile capture anvil for both White and Black.
+* **Citadels (Camps):**
+  * **Black captures:** Black treats **all 16** camp squares as hostile anvils (`isHostileBarrierForBlack`).
+  * **White captures:** Under Ashton rules, White can only use the **12 non-entrance camp squares** (`IS_CAMP_ANVIL[opp2]`), never the 4 doorway squares `a5, i5, e1, e9`.
 
-### 4.2 King Capture Mechanics
-Capturing the King depends strictly on his board position:
-
-1. **On the Throne (`e5`):**
-   The King is defended by the castle walls. Black must occupy all 4 orthogonal squares (`e6, e4, d5, f5`) to execute the capture.
-2. **Adjacent to the Throne (`e4, e6, d5, f5`):**
-   The Throne acts as a hostile barrier. Black must surround the King on all **3 remaining orthogonal sides**.
-3. **In the Open Field:**
-   The King loses his fortress protection. He is captured like a standard soldier via 2-sided custodian capture between two Black soldiers, or between one Black soldier and a hostile barrier (Throne or Camp).
+### 5.2 King Capture Mechanics
+Because the King has special fortress rules, `FastState.checkCapturesByBlack` distinguishes three cases:
+1. **King on Throne (`e5`):** Must be surrounded by Black soldiers on **all 4** orthogonal neighbors (`e4, e6, d5, f5`).
+2. **King Adjacent to Throne (`e4, e6, d5, f5`):** Must be surrounded by Black soldiers on the **3 remaining** orthogonal sides (the empty Throne supplies the 4th wall).
+3. **King in the Open Field:** Standard 2-sided custodian capture between two Black soldiers, or between one Black soldier and a hostile anvil (Throne or Camp).
 
 ```java
-// Open field capture check excerpt from FastState.java
+// Open-field White soldier capture check inside FastState.java
 int opp1 = to + step;
 int opp2 = to + 2 * step;
 if (board[opp1] == WHITE && (board[opp2] == BLACK || isHostileBarrierForBlack(opp2))) {
@@ -190,32 +216,39 @@ if (board[opp1] == WHITE && (board[opp2] == BLACK || isHostileBarrierForBlack(op
 
 ---
 
-## 5. 64-Bit Incremental Zobrist Hashing
+## 6. 64-Bit Incremental Zobrist Hashing (`ZobristHash.java`)
 
-Cycle detection, transposition lookups, and repetition checks require a compact, unique representation of the board state. Calculating a hash from scratch at every node wastes clock cycles.
+Transposition lookups and 2-fold repetition checks require a compact 64-bit fingerprint of the board state. Re-scanning all 81 squares at every search node would waste too many cycles.
 
-The engine maintains a 64-bit Zobrist hash updated incrementally via XOR operations (`^`).
+**Plain intuition:** Assign a unique 64-bit random serial number to every `(square, piece)` pair plus one extra number for Black's turn. The board's hash is the bitwise XOR (`^`) of all pieces currently standing on the board. Because XOR cancels identical values ($K \oplus K = 0$), moving a piece updates the hash in 3 CPU instructions without scanning the board.
 
-### 5.1 Key Initialization & Layout
-At startup, `ZobristHash.java` initializes pseudorandom 64-bit keys using a deterministic linear congruential generator initialized with seed `0x5441424C55544149L` (`"TABLUTAI"`):
+### 6.1 Deterministic Key Layout
+At JVM startup, `ZobristHash` initializes static 64-bit keys using Java's deterministic linear congruential generator `new Random(0x5441424C55544149L)` (`"TABLUTAI"` in ASCII hex):
 
 ```java
 public static final long[][] PIECE_KEYS = new long[81][4];
 public static final long BLACK_TURN_KEY;
 ```
 
-* `PIECE_KEYS[sq][piece]`: Unique 64-bit integer for every piece type (`EMPTY=0`, `WHITE=1`, `BLACK=2`, `KING=3`) at every square ($0 \dots 80$).
-* `BLACK_TURN_KEY`: A single 64-bit value toggled when Black holds the initiative.
+* `PIECE_KEYS[sq][EMPTY] = 0L`: Empty squares contribute nothing to the XOR sum.
+* `PIECE_KEYS[sq][WHITE]`, `PIECE_KEYS[sq][BLACK]`, `PIECE_KEYS[sq][KING]`: Deterministic 64-bit random keys for each square `0..80`.
+* `BLACK_TURN_KEY`: Single 64-bit random constant XORed when `turn == BLACK_TURN`.
 
-### 5.2 $O(1)$ Incremental Updates
-When a piece moves from square $u$ to square $v$, the hash is updated with three XOR operations:
+### 6.2 $O(1)$ Incremental Update Equations
+When piece $P$ slides from square $u$ to square $v$ and flips the turn:
 
-$$
-\text{Hash}' = \text{Hash} \oplus \text{Key}(P, u) \oplus \text{Key}(P, v) \oplus \text{BlackTurnKey}
-$$
+$$\text{Hash}' = \text{Hash} \oplus \text{Key}(P, u) \oplus \text{Key}(P, v) \oplus \text{BlackTurnKey}$$
 
-If the move captures an enemy pawn at square $c$:
+If the move captures enemy piece $P_{\text{cap}}$ at square $c$ (up to 3 captures logged in `UndoInfo`), each capture toggles out its key:
 
-$$\text{Hash}'' = \text{Hash}' \oplus \text{Key}(P_{\text{captured}}, c)$$
+$$\text{Hash}'' = \text{Hash}' \oplus \text{Key}(P_{\text{cap}}, c)$$
 
-Because $X \oplus K \oplus K = X$, unmaking a move applies the identical XOR sequence in reverse, restoring the previous 64-bit hash in $O(1)$ time without reading the 81-byte board array.
+* $\text{Hash}$: 64-bit state hash before the move.
+* $\text{Key}(P, u)$: 64-bit constant from `PIECE_KEYS[u][P]`.
+* $\text{BlackTurnKey}$: Turn-parity key toggled on every move.
+
+**Concrete example:** White moves a soldier (`P = 1`) from `e4` (`31`) to `e3` (`22`) with zero captures:
+1. Toggle old square off: `hash ^= PIECE_KEYS[31][1]`.
+2. Toggle new square on: `hash ^= PIECE_KEYS[22][1]`.
+3. Switch active turn to Black: `hash ^= BLACK_TURN_KEY`.
+4. When `unmakeMove` unwinds the recursion, it restores `state.zobristHash = undo.oldZobristHash` directly in 1 cycle without touching `PIECE_KEYS`.

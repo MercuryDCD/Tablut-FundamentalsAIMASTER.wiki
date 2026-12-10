@@ -1,43 +1,38 @@
 # 04 — Opening Book & Dihedral Symmetry
 
-In tournament matches governed by strict time limits, spending valuable search time on the opening moves is counterproductive. The first 4 to 6 plies follow established theoretical principles: White vacates central escape corridors while Black deploys outward to establish perimeter blockades.
+During turns 1–6 of a Tablut match, the branching factor sits at its maximum (50–60 legal moves per ply). Searching to Depth 6 from scratch wastes clock budget and risks stepping into well-known opening traps.
 
-This document details the $D_4$ Dihedral Symmetry Group implementation, 8-fold memory compression, canonical line storage, and sub-millisecond lookup mechanics in `OpeningBook.java`.
+`OpeningBook.java` replaces early search with an $O(1)$ hash-map lookup that returns pre-verified opening moves in under **0.01 ms**, saving nearly 100% of the turn clock for deep middlegame tactics.
 
 ---
 
-## 1. The $D_4$ Dihedral Symmetry Group (8-Fold Compression)
+## 1. Square Symmetry: 8× Coverage via the $D_4$ Dihedral Group
 
-The $9 \times 9$ Ashton Tablut board possesses complete square symmetry. A move played along the North axis is strategically identical to the equivalent move played along the South, East, or West axes.
+Because the $9 \times 9$ Ashton board (including the Throne, 4 camps, 16 escape squares, and starting setup) is completely square-symmetric, any opening along the North axis has identical strategic meaning when rotated or mirrored onto the South, East, or West axis.
 
-The board's geometric symmetry is governed by the **Dihedral Group of order 8 ($D_4$)**, consisting of:
+Mathematically, these 8 transformations form the **Dihedral Group $D_4$**:
 * **4 Rotations:** $0^\circ$ (identity), $90^\circ$ clockwise, $180^\circ$, and $270^\circ$ clockwise.
-* **4 Reflections:** Horizontal reflection (across row 4), Vertical reflection (across col 4), Main diagonal reflection ($y = x$), and Anti-diagonal reflection ($y = -x$).
+* **4 Reflections (Mirrors):** Horizontal flip (mirror columns), Vertical flip (mirror rows), Main diagonal ($y = x$), and Anti-diagonal ($y = -x$).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/wiki/MercuryDCD/Tablut-FundamentalsAIMASTER/assets/d4_symmetry.svg" alt="Dihedral Symmetry Group D4 — 8-Fold Opening Book Compression" width="100%"/>
 </p>
 
-### 1.1 Precomputed Coordinate Transformation Tables
-To eliminate run-time coordinate transformations during search, `OpeningBook.java` precomputes two lookup matrices:
+### 1.1 Precomputed `TRANSFORM` and `INVERSE_TRANSFORM` Matrices
+Rather than running trigonometric math during a game, `OpeningBook.java` populates two static lookup tables `[8][81]` once at startup:
 
-```java
-public static final int[][] TRANSFORM = new int[8][81];
-public static final int[][] INVERSE_TRANSFORM = new int[8][81];
-```
-
-For each square $\text{sq} = r \times 9 + c$:
-
-| Index | Symmetry Operation | Coordinate Mapping $(r', c')$ |
+| Symmetry Index | Operation | Forward Coordinate $(r', c')$ from $(r, c)$ |
 | :---: | :--- | :--- |
 | **0** | **Identity ($0^\circ$)** | $(r, c)$ |
-| **1** | **Rotation $90^\circ$ CW** | $(c, 8 - r)$ |
-| **2** | **Rotation $180^\circ$** | $(8 - r, 8 - c)$ |
-| **3** | **Rotation $270^\circ$ CW** | $(8 - c, r)$ |
-| **4** | **Horizontal Reflection** | $(8 - r, c)$ |
-| **5** | **Vertical Reflection** | $(r, 8 - c)$ |
+| **1** | **Rotate $90^\circ$ CW** | $(c, 8 - r)$ |
+| **2** | **Rotate $180^\circ$** | $(8 - r, 8 - c)$ |
+| **3** | **Rotate $270^\circ$ CW** | $(8 - c, r)$ |
+| **4** | **Horizontal Reflection** (mirror columns) | $(r, 8 - c)$ |
+| **5** | **Vertical Reflection** (mirror rows) | $(8 - r, c)$ |
 | **6** | **Main Diagonal Reflection** | $(c, r)$ |
 | **7** | **Anti-Diagonal Reflection** | $(8 - c, 8 - r)$ |
+
+For each square `sq = coord(r, c)` and transformed square `targetSq = coord(newR, newC)`, the static initializer stores both maps in tandem (`TRANSFORM[sym][sq] = targetSq` and `INVERSE_TRANSFORM[sym][targetSq] = sq`).
 
 ```mermaid
 ---
@@ -68,118 +63,73 @@ flowchart TD
     BestScan -- "Miss" --> Fallback["4-vCPU Lazy\nSMP Search"]:::state
 ```
 
-### 1.2 Memory Compression & State Normalization
-Rather than storing every opening move in all eight orientations, the opening book stores each position **only once** in its lexicographically smallest (canonical) orientation:
+### 1.2 Global 8-Symmetry Scan & Inverse Projection
+When `OpeningBook.addLine` registers a line, it stores each state's Zobrist hash directly in `Map<Long, List<BookEntry>> book` with ply-decayed priority `weight = Math.max(1, initialWeight - i * 5)` (unless a deeper entry is explicitly added with higher weight).
 
-$$\text{CanonicalHash}(S) = \min_{k=0}^{7} \text{ZobristHash}(\text{Transform}_k(S))$$
+At runtime, `lookupMove(state)` scans **all 8 symmetries** globally (`sym = 0..7`) instead of returning on the first match (`sym = 0`), preventing rotated tactical lines from being shadowed:
+1. Transforms `state` into orientation `sym` using `applyTransformation(state, transformed, sym)` and hashes it via `ZobristHash.computeInitialHash(transformed)`.
+2. For each `BookEntry` matching that hash, projects the move back into real board squares and verifies legality:
+   ```java
+   int from = INVERSE_TRANSFORM[sym][Move.getFrom(entry.move)];
+   int to   = INVERSE_TRANSFORM[sym][Move.getTo(entry.move)];
+   int actualMove = Move.encode(from, to);
+   if (isMoveLegal(state, actualMove)) { ... }
+   ```
+3. Deduplicates identical `actualMove` entries across symmetries, preserving the **highest `entry.weight`**.
+4. Calls `selectMove(combined)`, which picks the top-weight move deterministically in tournament mode (`greedy = true`, `epsilon = 0.0`).
 
-This 8-fold reduction reduces memory footprint:
-* **29 canonical opening systems** (**41 `addLine` sequences** spanning turns 1 through 6).
-* **117 canonical states** stored in memory (`OpeningBook.size() == 117`).
-* **936 reachable $D_4$-symmetric board positions** recognized instantaneously at run-time.
+**Concrete example:** Line 0B stores `1. e4 -> d4` followed by `1... i4 -> e4` (weight `130`). If an opponent plays the $90^\circ$-rotated move `1. d5 -> d6`:
+* Orientation `sym = 0` might match a lower-weight line (`95`), whereas `sym = 3` maps the board onto Line 0B (`130`).
+* Scanning all 8 orientations selects weight `130`, projects `i4 -> e4` back through `INVERSE_TRANSFORM[3]`, and immediately executes the winning capture **`d1 -> d5`**.
 
----
-
-## 2. Canonical Ashton Opening Theory
-
-The stored opening lines reflect Ashton Tablut principles:
-
-### 2.1 White Opening Principles: Cross-Clearing
-At the starting position, the King is surrounded by 8 defenders blocking all orthogonal rays. The primary White plan clears these internal defenders to open escape corridors:
-1. `e4 -> e3`: Vacates the South corridor, allowing the King direct downward mobility.
-2. `e6 -> e7`: Vacates the North corridor.
-3. `d5 -> c5`: Vacates the West corridor.
-4. `f5 -> g5`: Vacates the East corridor.
-
-Clearing a defender along one axis forces Black to commit resources to block that corridor, opening opportunities for White on the perpendicular axis.
-
-### 2.2 Black Opening Principles: Rhombus Deployment
-Black starts with 16 pawns clustered in camps along the board edges. Moving haphazardly allows White to breakthrough. The canonical Black lines prioritize:
-* **Preserving Camp Doorways:** The front soldiers (`e2, e8, b5, h5`) remain stationed at camp exits to prevent White from slipping behind the lines.
-* **Occupying Rhombus Squares:** Flanking pawns exit their camps to occupy the Rhombus ring (`b5 -> b3`, `h5 -> h7`, `e2 -> c2`, `e8 -> g8`), erecting an outer barrier before White's King can escape the central zone.
-
-### 2.3 Peer Counter-Lines
-The opening book incorporates specific empirical counter-lines against common strategies used by peer engines:
-* **Countering `f1 -> f3`:** If Black attempts an early flank attack with `f1 -> f3`, the book responds with `d5 -> d6`, threatening the North-West axis where Black's defensive structure is thinned.
-* **Countering `e6 -> f6`:** If White plays an early flank move `e6 -> f6`, Black responds with `e8 -> g8`, anchoring the North-East quadrant and securing the Rhombus barrier.
-
-### 2.4 Phase 13 Sanitization & The Throne Retention Invariant
-During inter-version benchmark matches at 15s/move, an empirical vulnerability was uncovered: Line 1 of the opening book opened with `e3d3`, `e2c2`, `e4f4`, `e8g8`, followed on Move 3 by `e5 -> e4`.
-* **The Vulnerability:** Vacating `e5` moved the King voluntarily out of the Castle onto `e4`. Under Ashton rules:
-  1. On `e5`, the King requires 4 Black soldiers to be captured. Outside `e5`, it requires only 2.
-  2. The vacated Throne immediately converted into a permanent hostile capture anvil (`throneAnvilThreats`), severing White's defense and allowing Black to pin the King against the southern camps.
-* **The Fix:**
-  - Deprecated `e5 -> e4` across all 24 canonical variations. White keeps the King anchored on the Throne while defenders clear peripheral corridors (`d5 -> d6`, `f5 -> f6`, `e4 -> c4`).
-  - Added a strict runtime assertion in `OpeningBook.addLine`:
-    ```java
-    if (fromSq == BoardConstants.THRONE || toSq == BoardConstants.THRONE) {
-        throw new IllegalArgumentException("Opening book cannot include moves from/to the Throne (e5)");
-    }
-    ```
-  - This invariant guarantees that no dihedral transformation produces premature Throne evacuations.
+### 1.3 Coverage & Footprint
+* **29 canonical opening systems** (**41 `addLine` sequences** spanning turns 1 to 6).
+* **117 canonical board states** stored in `HashMap` (`OpeningBook.size() == 117`).
+* **936 $D_4$-symmetric positions** recognized in `< 0.01 ms`.
 
 ---
 
-## 3. Lookup Performance & Operational Modes
+## 2. Opening Strategy, Counter-Lines & Safety Invariants
 
-### 3.1 Sub-Millisecond Execution Profile
-When `OpeningBook.findMove(state)` is called:
-1. It applies the 8 transformations using precomputed lookup tables.
-2. It probes the internal hash map for the canonical key.
-3. Upon a match, it projects the canonical move back into real board coordinates using `INVERSE_TRANSFORM[symmetryIndex]`:
+### 2.1 White Outer-Cross Sanitization (Avoiding Turn-1 Self-Hanging)
+At Move 1, White's 8 soldiers lock all 4 orthogonal axes around `e5`.
+* **Preferred Turn-1 Outer-Cross Openings (weight `145`):** Lines 10, 12, 14, and 17 clear outer cross defenders (`e7 -> f7`, `e7 -> d7`, `c5 -> c4`, `g5 -> g6`) so the King stays safe behind inner blockers while lateral lanes open.
+* **Why Turn-1 inner-cross moves are sanitized out:** Advancing an inner defender like `1. e4 -> d4` leaves `e3` unguarded; Black immediately captures `e3` via `1... i4 -> e4` using the South camp (`e2/e1`) as an anvil.
+
+### 2.2 Black Principles: Keep the Fronts & Rhombus Deployment
+* **Keep the Fronts:** Camp doorway pawns (`e2, e8, b5, h5`) remain anchored on exits unless immediate defense requires sliding elsewhere.
+* **Rhombus Blockade:** Flanking pawns move cleanly onto the 8-point ring (`b5 -> b3`, `h5 -> h7`, `e2 -> c2`, `e8 -> g8`), sealing White inside the central $5 \times 5$ area.
+
+### 2.3 Selective `startPly` Filtering & Asymmetric Counter-Systems
+When adding counter-lines against an opponent's inaccuracy, the engine must know **how to punish** the opponent's move without ever playing that mistake itself. `addLine(uciMoves, initialWeight, startPly)` advances moves `0 .. startPly - 1` on a scratch `FastState` without inserting them into `book`, saving entries **only** for `i >= startPly`:
+* **Black Punishments (`startPly = 1`):** Lines 0A, 0B, and 0D store Black tactical captures (`i4 -> e4`, `b5 -> c5`, `h5 -> g5`) in response to unsafe White moves (`e4 -> d4`, `c5 -> c7`, `g5 -> g7`).
+* **Empirical Peer Counter-Lines:** Include responses against early flank probes (`d1 -> d3` countered by `d4 -> c4` / `d5 -> d6` in Lines 25–26 at `startPly = 2`, and `f1 -> f4` countered by `d2 -> d3` in Lines 27–28 at `startPly = 4`).
+* **Line 29 White Flank Counter-System vs. `1... e2 -> g2`:** Against `1. e7 -> f7, 1... e2 -> g2`, six graduated `addLine` calls with even-ply `startPly = 2, 4, 6` (weights `135, 145, 155`) teach White replies (`2. e6 -> c6`, `2. f5 -> f3`, `3. d5 -> d6`, `4. f5 -> f4` vs `b5b3`, `h5h7`, `e8c8`) while leaving Black's repertoire completely untouched.
+
+### 2.4 The Throne Retention Invariant
+Earlier lines moved the King voluntarily off `e5` on Move 3 (`e5 -> e4`). Benchmarks exposed a dual failure:
+1. Inside `e5`, Black needs **4** attackers to capture the King; once on `e4`, Black needs only **2** attackers (or 1 plus the empty Throne/camp anvil).
+2. Vacating `e5` activates `e5` as a permanent hostile capture anvil (`throneAnvilThreats`) splitting White's defense.
+
+`OpeningBook.addLine` enforces a strict runtime invariant forbidding any opening move from `e5`:
 
 ```java
-int transformedFrom = Move.getFrom(canonicalMove);
-int transformedTo = Move.getTo(canonicalMove);
-int realFrom = INVERSE_TRANSFORM[bestSym][transformedFrom];
-int realTo = INVERSE_TRANSFORM[bestSym][transformedTo];
-return Move.encode(realFrom, realTo);
+if (from == BoardConstants.THRONE) {
+    throw new IllegalArgumentException("Suicidal opening move from Throne detected: " + uci);
+}
 ```
-
-Total lookup latency is **$< 0.01 \text{ ms}$** (typically sub-microsecond on modern CPUs). The engine returns its move instantaneously on turns 1–5, preserving the entire clock budget for deep midgame searches.
-
-### 3.2 Dual Operational Modes
-`OpeningBook.java` supports two operational modes:
-* **Deterministic Greedy Mode (`greedy = true`, default `epsilon = 0.0`):**
-  Used during official tournament matches. Scans all 8 $D_4$ symmetries globally and always selects the move with the highest empirical weight (`epsilon > 0.0` enables optional $\varepsilon$-greedy exploration among alternative valid book moves).
-* **Weighted Stochastic Sampling (`greedy = false`):**
-  Used during automated SPSA parameter tuning. Candidate book moves are sampled probabilistically based on their relative weights, introducing game tree variety into training self-play matches.
 
 ---
 
-## 4. Automated Opening Mining & Exploration (`mine_openings.py` & `BookBuilder.java`)
+## 3. Operational Modes & Offline Opening Tools
 
-To systematically discover and expand high-leverage opening variations from both recorded matches and deep search, the engine incorporates two offline tools:
-* **`BookBuilder.java`:** Runs 4-thread `ParallelSearchEngine` continuations (Depth 6–7) from canonical openings and outputs verified `addLine(...)` snippets.
-* **`scripts/mine_openings.py`:** Automated referee log parser:
+### 3.1 Tournament vs. Training Modes
+* **Tournament Mode (`greedy = true`, default `epsilon = 0.0`):** Strictly deterministic selection of the highest-weight legal move across all 8 symmetries (`epsilon > 0.0` enables optional $\varepsilon$-greedy secondary exploration).
+* **Self-Play Tuning Mode (`greedy = false`):** Samples moves randomly with probability proportional to `entry.weight` (`Math.max(1, weight)`), generating diverse realistic middlegames for offline SPSA training.
 
-```bash
-python scripts/mine_openings.py --logs-dir logs --max-plies 6 --min-winrate 0.70
-```
-
-1. **Log Ingestion:** Parses server match transcripts, reconstructing the sequence of moves and final game outcomes.
-2. **Frequency & Win-Rate Aggregation:** Groups opening trajectories by canonical $D_4$ hash up to ply 6, computing empirical win/loss ratios for each branch.
-3. **Java Code Generation:** Automatically synthesizes sanitized `addLine(...)` statements for high-winrate branches ($> 70\%$), ready for insertion into `OpeningBook.java` with automatic validation against the Throne retention invariant.
-
----
-
-## 5. Phase 14–17 Opening Sanitization, Global $D_4$ Lookup & NNUE Counters
-
-### 5.1 Tactical Outer-Cross Sanitization (Phase 15)
-Analysis of live tournament losses against deep engines revealed that early inner-cross moves (e.g., $1. \dots e4 \to d4$) left friendly defenders tactically hanging (*en prise*) to immediate double-flank captures on ply 2.
-
-White openings were sanitized using `startPly` filtering to strictly favor secure outer-cross extensions:
-* $1. e7 \to f7$, $1. c5 \to c4$, $1. g5 \to g6$
-* Elimination of premature King moves and inner-corridor self-hanging moves.
-* Dedicated Black counter-punishment line ($i4 \to e4$) punishing early White inaccuracies.
-
-### 5.2 Global $D_4$ Best-Weight Lookup & Deterministic Default (Phase 16)
-Prior lookup logic returned on the first matching symmetry (`sym=0`), which could shadow higher-weight rotated tactical lines (such as Line 0B rotations `1. d5d6 -> d1d5` and `1. f5f4 -> f9f5`). In Phase 16:
-* `OpeningBook.lookupMove` scans **all 8 $D_4$ symmetries** globally and selects the highest-weight canonical entry across all orientations.
-* Tournament default exploration is set strictly deterministic (**$\varepsilon = 0.0$**) to always play the highest-verified theoretical reply, while retaining configurable $\varepsilon$-greedy / weighted stochastic sampling for offline SPSA self-play diversity.
-
-### 5.3 Line 29: White Counter-System vs. `1... e2 -> g2` (Phase 17)
-To counter early Black flank deployment `1... e2 -> g2` after `1. e7 -> f7`, Phase 17 added Line 29 (`e6c6`, `d5d6`, `f5f4`, `f5f3` continuations against `b5b3`, `h5h7`, and `e8c8`) using even-ply `startPly = uciMoves.length - 1` (plies 2, 4, 6) so **only White book moves are recorded** while leaving Black's opening repertoire completely untouched.
-
-### 5.4 Code Freeze Declaration
-The opening book theory and global $D_4$ transformation engine are **permanently frozen** and certified via `OpeningBookTest` and `Phase16RecalibrationTest`.
+### 3.2 Offline Expansion Tools (`BookBuilder.java` & `scripts/mine_openings.py`)
+* **`BookBuilder.java`:** Runs 4-thread `ParallelSearchEngine` continuations (Depth 6–7) from canonical openings and prints verified `addLine(...)` snippets.
+* **`scripts/mine_openings.py`:** Parses official referee server logs (`logs/*_server.log`), aggregates canonical $D_4$ trajectories up to `--max-plies 6`, computes win rates, and emits sanitized `addLine(...)` candidates above `--min-winrate 0.70` validated against the Throne retention rule:
+  ```bash
+  python scripts/mine_openings.py --logs-dir logs --max-plies 6 --min-winrate 0.70
+  ```

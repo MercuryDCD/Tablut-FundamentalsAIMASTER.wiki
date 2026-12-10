@@ -1,52 +1,48 @@
 # 07 — Protocol, CLI & Execution
 
-Deploying an autonomous game agent into the official tournament evaluation framework requires strict adherence to network framing protocols, command-line arguments, virtual machine hardware limitations, and computational activity rules.
+Competing in the official UNIBO tournament requires strict compliance with network framing, command-line arguments, deadline cutoffs, and CPU quiescence rules. One framing error, deadlocked thread, or 1-millisecond timeout overshoot causes immediate disqualification.
 
-This document details the TCP wire protocol, dynamic time allocation safeguards, competition VM constraints, and execution scripts implemented in `TablutAgentClient.java`, `StateAdapter.java`, and `runmyplayer.sh`.
+This page documents the TCP protocol (`TablutAgentClient.java`), board translation (`StateAdapter.java`), two-tier time manager (`SearchEngine.java`), VM constraints, `runmyplayer.sh`, and local test/match harnesses.
 
 ---
 
-## 1. TCP Wire Protocol & Message Framing
+## 1. TCP Wire Protocol & Board Translation
 
-The competition referee server communicates with players over standard TCP sockets:
-* **White Player Connection:** Port `5800`
-* **Black Player Connection:** Port `5801`
+The official referee server (`Server.jar`) listens on two fixed TCP ports:
+* **White Player:** Port `5800`
+* **Black Player:** Port `5801`
 
 ### 1.1 4-Byte Big-Endian Length-Prefixed Framing
-All socket communication uses big-endian 4-byte integer length framing:
+Every wire packet carries a **4-byte Big-Endian integer length prefix** (`>i`, network byte order) specifying the exact byte length of the UTF-8 string immediately following it:
 
-```
-+-----------------------------+------------------------------------+
-| Payload Length (4 Bytes)     | UTF-8 Encoded Payload String       |
-| Big-Endian Integer (Network)| (JSON Object or Player Name)       |
-+-----------------------------+------------------------------------+
+```text
++-----------------------------------+------------------------------------+
+| Payload Length (4 Bytes)          | UTF-8 Payload String               |
+| Big-Endian Integer (network order)| (Player Name or Board State JSON)  |
++-----------------------------------+------------------------------------+
 ```
 
-In Java, this framing is handled via `DataOutputStream` and `DataInputStream`:
+Inherited from `TablutClient`, `TablutAgentClient` exchanges framed JSON strings via `DataOutputStream` and `DataInputStream`:
 
 ```java
-// Writing a framed message
+// Write framed JSON string
 byte[] bytes = jsonString.getBytes(StandardCharsets.UTF_8);
 outputStream.writeInt(bytes.length);
 outputStream.write(bytes);
 outputStream.flush();
 
-// Reading a framed message
+// Read framed JSON string (kernel blocks with 0.0% CPU until server sends)
 int length = inputStream.readInt();
 byte[] buffer = new byte[length];
 inputStream.readFully(buffer);
 String response = new String(buffer, StandardCharsets.UTF_8);
 ```
 
-### 1.2 Handshake & Message Exchanges
-1. **Handshake:** Immediately upon opening the TCP connection, the client sends its player name string (e.g., `"DajeGeppetto"`).
-2. **Initial State:** The client blocks on the socket to read the referee server's initial board state JSON.
-3. **Turn Loop:**
-   * When it is the agent's turn to move, it computes the best action and dispatches a JSON move:
-     ```json
-     {"from": "e4", "to": "e3", "turn": "WHITE"}
-     ```
-   * When it is the opponent's turn, the client enters a blocking read awaiting the server's state update broadcast.
+### 1.2 Match Lifecycle, `StateAdapter.java` & Server Sync
+1. **Connect & Handshake:** `TablutAgentClient` opens TCP connection to `<SERVER_IP>:<PORT>` and sends player name `"DajeGeppetto"`.
+2. **Board Ingestion (`StateAdapter.loadFromState`):** Reads UNIBO `StateTablut` (`State.Pawn[9][9]`), flattens into our `byte[81]` array (`sq = row * 9 + col`), sets `whiteCount`, `blackCount`, `kingSquare`, and recomputes 64-bit `zobristHash`.
+3. **Capture-Triggered Repetition Reset:** Whenever `whiteCount` or `blackCount` decreases relative to the previous board, `TablutAgentClient` resets `historyCount = 0`. Because captures permanently alter material, prior boards can never repeat—matching `drawConditions.clear()` inside the official `Server.jar` so engine and referee agree 100% on 2-fold draws.
+4. **Action Dispatch (`StateAdapter.toAction`):** Converts the selected 32-bit `int` move back to algebraic UNIBO `Action` JSON (`{"from":"e7","to":"f7","turn":"WHITE"}`) and waits for the next server state broadcast.
 
 ```mermaid
 sequenceDiagram
@@ -86,41 +82,29 @@ sequenceDiagram
 
 ---
 
-## 2. Dynamic Time Management & Two-Tier Cutoffs
+## 2. Dynamic Time Management (`timeSafetyRatio = 0.96`)
 
-The referee server dynamically configures move timeout limits via command-line arguments (typically 60s, 30s, or 15s). Exceeding the timeout by even a single millisecond causes an immediate forfeit.
+The server passes `<TIMEOUT_SECONDS>` on startup (60s standard, or shorter 30s/15s/10s tests). Going 1 ms over the deadline forfeits the game.
 
-`SearchEngine.java` dynamically calculates search budgets based on the `<TIMEOUT_SECONDS>` parameter passed at startup:
+`TablutAgentClient` sets `timeSafetyRatio = 0.96`, yielding `allocatedTimeMs = timeoutMs * 0.96` (`57.6s` on a `60s` clock—leaving a `2.4s` buffer for worker joins, JSON serialization, and TCP round-trip).
 
-### 2.1 The Two-Tier Cutoff Architecture & Partial-Depth Adoption
-1. **Tier 1: Predictive Soft Cutoff with Dynamic $b_{\text{eff}}$ Calibration (Root Level):**
-   Iterative deepening checks before initiating depth iteration $d+1$. Once `elapsedSoFar >= 0.82 * allocatedTimeMs`, it estimates the next depth's cost using an exponentially smoothed empirical branching factor ($d \ge 3$):
+### 2.1 Two-Tier Cutoff Architecture & Partial-Depth Adoption
+1. **Tier 1 (Predictive Soft Cutoff at 82%):** Before launching Depth $d+1$, `SearchEngine` / `ParallelSearchEngine` update the empirical effective branching factor $b_{\text{eff}}$ via exponential smoothing for $d \ge 3$:
 
-   $$b_{\text{eff}} \leftarrow 0.65 \, b_{\text{eff}} + 0.35 \cdot \text{clamp}\left(2.2, \, 3.5, \, \frac{T_d}{T_{d-1}}\right)$$
+$$b_{\text{eff}} \leftarrow 0.65 \, b_{\text{eff}} + 0.35 \cdot \text{clamp}\!\left(2.2, \; 3.5, \; \frac{T_d}{T_{d-1}}\right)$$
 
-   If $T_{\text{elapsed}} + 0.50 \cdot (T_d \times b_{\text{eff}}) > T_{\text{allocated}}$, depth $d+1$ is skipped because remaining time cannot cover even the PV and top tactical moves.
-2. **Tier 2: Emergency Hard Cutoff (Interior Tree Nodes & Quiescence):**
-   Interior search and Quiescence nodes poll the clock every 4096 nodes using bitwise masking:
-
+   * $T_d, T_{d-1}$: Measured durations of the two last finished depths.
+   * If `elapsed >= 0.82 * allocatedTimeMs` **and** `elapsed + 0.50 * (T_d * b_eff) > allocatedTimeMs`, Depth $d+1$ does not start.
+2. **Tier 2 (Emergency Hard Cutoff at 96%):** Calling `System.currentTimeMillis()` at every tree node would slow search via clock syscalls. Instead, `negamax` polls the clock every $2^{12} = 4096$ nodes using single-cycle bitwise masking (`(nodesVisited & 4095) == 0`), and `QuiescenceSearch` polls every `1024` nodes (`(qsNodes & 1023) == 0`):
    ```java
    if ((nodesVisited & 4095) == 0) {
-       if (System.currentTimeMillis() >= hardDeadline) {
+       if (System.currentTimeMillis() >= hardDeadlineMs) {
            this.stopped = true;
-           return 0; // Immediate unwind
+           return 0; // Unwind search cleanly within ~1-2 ms
        }
    }
    ```
-
-   Bitwise polling `(nodesVisited & 4095) == 0` eliminates system-call overhead while ensuring a hard stop within 1–2 milliseconds of the deadline.
-3. **Verified Partial-Depth Root Adoption (Phase 17):**
-   If the hard deadline interrupts depth $d$ after `rootMoves[0]` has finished and a non-hanging candidate achieved a complete in-window PVS score (`alpha < bestScoreThisDepth < beta`), the engine adopts that verified depth-$d$ improvement rather than throwing away the partial iteration.
-
-### 2.2 Configurable Safety Ratio
-To maximize search depth while reserving a safe JVM thread-join and TCP transmission margin (2.4s on a 60s timeout), the engine sets:
-
-$$\text{timeSafetyRatio} = 0.96$$
-
-At `60s/move`, the search uses up to **57.6 seconds** per full move (and exits in **0–6 ms** whenever an $O(1)$ or forced mate/escape is detected), empirically certified with zero timeout forfeits across all official 60s matches.
+3. **Verified Partial-Depth Root Adoption:** If the 96% hard deadline stops Depth $d+1$ **after** `rootMoves[0]` completed and a non-hanging candidate achieved a full in-window PVS score (`alpha < bestScoreThisDepth < beta`), the engine safely adopts that deeper verified move instead of throwing away the iteration.
 
 ```mermaid
 ---
@@ -147,40 +131,36 @@ flowchart LR
 
 ---
 
-## 3. Strict Adversary Turn Invariant (0.0% CPU)
+## 3. Strict Adversary-Turn Rule (0.0% CPU)
 
 > [!IMPORTANT]
-> Official competition rules strictly prohibit running search threads, background pondering, or speculative evaluation while waiting for the opponent's move.
+> Official tournament rules strictly prohibit running background search threads or speculative pondering while awaiting the opponent's move.
 
-`TablutAgentClient.java` guarantees compliance:
-* As soon as a move is transmitted to the referee server, all worker threads in `ParallelSearchEngine` are stopped and joined.
-* The main thread invokes `DataInputStream.readFully()`, entering a kernel-level blocking read on the TCP socket.
-* CPU utilization remains at **0.0%** throughout the opponent's entire turn, preventing disqualification.
+`TablutAgentClient` and `ParallelSearchEngine` guarantee compliance:
+1. Once `chooseBestWorker` returns a move, `stopped = true` stops and joins all helper threads so the pool parks in `WAITING`.
+2. After writing the JSON move to the referee socket, the main thread blocks inside `DataInputStream.readFully()`, holding CPU utilization at **0.0%** throughout the adversary's turn.
 
 ---
 
-## 4. Competition VM Constraints & Deployment
+## 4. VM Constraints & CLI Execution (`runmyplayer.sh`)
 
-Tournament evaluation takes place inside a headless Debian Linux VirtualBox appliance:
-* **Hardware:** 4 vCPUs, 8 GB RAM, 30 GB disk.
-* **No GPU:** All search, heuristic evaluation, and matrix transformations run exclusively on CPU.
-* **Zero Internet Connectivity:** The VM is completely disconnected from external networks during matches. All bytecode, opening books, and runtime assets are pre-packaged locally.
-* **Disk Space Conservation:** The VM evaluation environment monitors disk consumption. Verbose debug logging to stdout or sprawling disk log files can saturate storage, triggering disqualification. Standard stdout is silenced in production.
+Competition matches run inside an isolated Debian Linux VirtualBox appliance (**4 vCPUs**, **8 GB RAM**, **30 GB disk**, **no GPU**, **no internet access**). Console output prints only concise one-line summaries per turn so disk space never saturates.
 
-### 4.1 CLI Execution Syntax
-The official execution script conforms to the competition specification:
+### 4.1 Positional CLI & JVM Syntax
+* **Official VM Wrapper:**
+  ```bash
+  /home/tablut/tablut/runmyplayer.sh <ROLE> <TIMEOUT_SECONDS> <SERVER_IP>
+  ```
+  1. `<ROLE>`: `WHITE` or `BLACK` (**strictly case-insensitive**, e.g. `white`, `White`, `wHitE`, `bLaCk`).
+  2. `<TIMEOUT_SECONDS>`: Integer move deadline in seconds.
+  3. `<SERVER_IP>`: IP address of the referee server (never hardcoded).
+* **Direct Java Entry Point:** Uses `-Xmx4g -Xms512m -XX:+UseG1GC` so G1GC and the 134 MB Transposition Table fit comfortably well below the 8 GB VM limit:
+  ```bash
+  java -Xmx4g -Xms512m -XX:+UseG1GC -cp "$CLASSPATH" tablut.engine.TablutAgentClient <ROLE> <TIMEOUT_SECONDS> <SERVER_IP>
+  ```
 
-```bash
-/home/tablut/tablut/runmyplayer.sh <ROLE> <TIMEOUT_SECONDS> <SERVER_IP>
-```
-
-Parameters must be handled in exact positional order:
-1. `<ROLE>`: `WHITE` or `BLACK` (**strictly case-insensitive**, e.g., `white`, `White`, `WHITE`).
-2. `<TIMEOUT_SECONDS>`: Integer specifying the maximum allowed decision time per move.
-3. `<SERVER_IP>`: IP address of the referee server.
-
-### 4.2 Script Architecture (`runmyplayer.sh`)
-The execution wrapper is formatted with POSIX `LF` line endings (not Windows `CRLF`), executable permissions (`chmod +x`), UTF-8 fallback compilation, and tuned G1GC heap flags (`-Xmx4g -Xms512m -XX:+UseG1GC`):
+### 4.2 Wrapper Script (`runmyplayer.sh`)
+Saved strictly with POSIX `LF` line endings and executable permissions (`chmod +x`):
 
 ```bash
 #!/bin/bash
@@ -210,31 +190,27 @@ exec java -Xmx4g -Xms512m -XX:+UseG1GC -cp "$CLASSPATH" tablut.engine.TablutAgen
 
 ---
 
-## 5. Testing & Regression Harnesses
+## 5. Verification, Match & Tournament Harnesses
 
-The engine includes automated orchestration scripts for local certification, baseline smoke testing, and inter-version regression checks:
+For the complete catalog of project scripts, see [`SCRIPTS.md`](../../SCRIPTS.md). Key local and VM orchestration scripts:
 
-### 5.1 Pre-Submission Certification (`scripts/verify_local.ps1` & `scripts/verify_vm.sh`)
-Performs a clean UTF-8 build, verifies LF endings, checks starter-file immutability, runs the **8 core Java certification suites**, and executes an end-to-end `Server.jar` match against `RandomPlayer.jar` (invoked with mixed-case `wHitE`):
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/verify_local.ps1
-```
-```bash
-./scripts/verify_vm.sh
-```
+* **Pre-Submission Certification (`scripts/verify_local.ps1` / `scripts/verify_vm.sh`):** Clean UTF-8 build, LF verification, starter-file immutability check, **8 core Java certification suites**, and an end-to-end `Server.jar` smoke match invoked with `wHitE`:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts/verify_local.ps1
+  ```
+  ```bash
+  ./scripts/verify_vm.sh
+  ```
+* **Single Official Referee Match (`scripts/match_official.ps1` & `scripts/test_match.ps1`):** Plays one official `Server.jar` match against `RANDOM`, `LUCA`, or self-play (`-EnableGui` optional):
+  ```powershell
+  .\scripts\match_official.ps1 -Role WHITE -Opponent RANDOM -Timeout 60
+  ```
+* **Inter-Version Regression (`scripts/tournament_versions.ps1` & `scripts/match_versions.ps1`):** Pits current local code (`LOCAL`) against historical Git commits inside isolated worktrees on `Server.jar`:
+  ```powershell
+  # Multi-version round-robin across commits + LOCAL:
+  powershell -ExecutionPolicy Bypass -File scripts/tournament_versions.ps1 -Commits @("f19e060", "90fe1c0", "LOCAL") -GamesPerPair 2 -Timeout 15
 
-### 5.2 Official Referee Match Runner (`scripts/match_official.ps1`)
-Launches `Server.jar` with DajeGeppetto against `RandomPlayer.jar` or self-play (`-EnableGui` optional):
-```powershell
-.\scripts\match_official.ps1 -Role WHITE -Opponent RANDOM -Timeout 60
-```
-
-### 5.3 Inter-Version Regression Harness (`scripts/tournament_versions.ps1` & `scripts/match_versions.ps1`)
-Pits the current working tree (`LOCAL`) against one or more historical Git commits on `Server.jar` to detect regressions or validate heuristic updates:
-```powershell
-# Multi-version round-robin across commits + LOCAL:
-powershell -ExecutionPolicy Bypass -File scripts/tournament_versions.ps1 -Commits @("f19e060", "90fe1c0", "LOCAL") -GamesPerPair 2 -Timeout 15
-
-# Quick head-to-head match against HEAD~1:
-powershell -ExecutionPolicy Bypass -File scripts/match_versions.ps1 -Commit HEAD~1 -Games 2 -Timeout 15
-```
+  # Quick head-to-head check against HEAD~1:
+  powershell -ExecutionPolicy Bypass -File scripts/match_versions.ps1 -Commit HEAD~1 -Games 2 -Timeout 15
+  ```
+* **Multi-Competitor & External Benchmarks (`scripts/tournament_vs_opponents.ps1` & `scripts/tournament_vs_luca.ps1`):** Evaluates DajeGeppetto on `Server.jar` against external UNIBO champions (`brainmates`, `thor`) and neural engines (`trained_v6.nnue` / `cnn_v4`).
